@@ -386,3 +386,7 @@ https://github.com/caddyserver/caddy/blob/v2.11.7/modules/caddyhttp/app.go#L939
 2116	2.11.6	 あり	 400	 出る	なし				           000
 2117	2.11.7	 あり	 400	 出る	なし				           60秒
 2118   2.11.8~9	 あり	 400	 なし			
+
+Po
+
+https://github.com/caddyserver/caddy/security/advisories?page=2

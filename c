@@ -316,3 +316,50 @@ Via なし時の出力: 応答に Via ヘッダーがなければ何も表示さ
 https://github.com/caddyserver/caddy/blob/v2.11.1/modules/caddyhttp/server.go#L489
 2.11.2: 同じ489行目 HTTP/1.1だけに限定
 https://github.com/caddyserver/caddy/blob/v2.11.2/modules/caddyhttp/server.go#L489
+
+
+	
+④Via が出る → 2.11.2（何も出なければ⑤へ）
+curl -sk --http1.1 -D - -o /dev/null --request-target 'http://a[::1]/' https://localhost:$P | grep -i '^via'
+
+curl — HTTP/HTTPS リクエストを送る CLI ツール
+-s (--silent) — 進捗バーやエラーメッセージの表示を抑制
+-k (--insecure) — 自己署名証明書やホスト名不一致などの TLS 証明書検証をスキップ
+--http1.1 — HTTP/1.1 を強制
+-D - (--dump-header -) — 受信したレスポンスヘッダーを標準出力へダンプ
+-o /dev/null — レスポンスボディを破棄
+--request-target 'http://a[::1]/' — リクエストラインのターゲット（通常は / のようなパス）を明示的に上書きして送信（a[::1] のような非標準ホスト表記に対するパーサー挙動を確認）
+https://localhost:$P — 接続先（変数 $P で指定したポートのローカル HTTPS エンドポイント）
+| grep -i '^via' — レスポンスヘッダーから Via: 行のみを抽出（なければ無出力・終了コード 1）
+
+	
+根拠
+2.11.2が使うGo 1.26.0: url.go 550行目 != -1（位置を問わない）
+https://github.com/golang/go/blob/go1.26.0/src/net/url/url.go#L550
+2.11.3が使うGo 1.26.3: url.go 549行目 > 0（先頭以外なら拒否）
+https://github.com/golang/go/blob/go1.26.3/src/net/url/url.go#L549
+
+	
+⑤ 1 → 2.11.3、0 → 2.11.4
+
+{ printf 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\4\0\0\0\0\0\0\0\x20\1\5\0\0\0\1\x82\x87\4\x11http://localhost/\1\x09localhost'; sleep 1; } \
+ | openssl s_client -connect localhost:$P -alpn h2 -quiet -no_ign_eof 2>/dev/null | grep -ac test
+  
+
+このコマンドは、ALPN h2 で TLS 接続したうえで、生の HTTP/2 フレーム（プリフェイス＋異常な擬似ヘッダーを含む HEADERS フレーム）を送り、応答ストリーム中に test が何行含まれるかを数える検証用ワンライナーです。
+処理の内訳
+{ printf '...'; sleep 1; } — HTTP/2 の接続プリフェイスとバイナリフレームを標準出力へ流し、レスポンス受信を待つために 1 秒間 EOF を遅らせます。
+PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n — HTTP/2 クライアント接続プリフェイス。
+続くバイト列 — フレームヘッダ（長さ・種別・フラグ・ストリームID）と HPACK 符号化部を含み、先頭側は \0\0\0\4\0\0\0\0（長さ4・種別0のフレームヘッダ相当）と \0\0\0\x20\1\5\0\0\0\1...（長さ32・HEADERS 種別・END_STREAM | END_HEADERS フラグ・ストリーム1）のような構造になっています。
+HPACK 部分の狙い — 静的テーブル参照（:method: GET 相当の \x82、:scheme: https 相当の \x87 など）に続けて、:path に http://localhost/、:authority に localhost を詰めるなど、スキーム／パス／ホストのねじれやパース挙動を突くテストペイロードです。
+openssl s_client -connect localhost:$P -alpn h2 -quiet -no_ign_eof 2>/dev/null — ローカルの $P ポートへ h2 ネゴシエーションで TLS 接続し、バナー等を抑止（-quiet）しつつ、入力が終わっても即座に半閉鎖せず応答を待ちます（-no_ign_eof）。
+| grep -ac test — バイナリ混じりの応答（-a）から test に一致する行数をカウント（-c）します。
+このコマンドの特徴・注意点
+「test を数えている」点の意味: 通常のステータスコード確認ではなく、レスポンスボディやエラーページ／デバッグ出力に固定文字列（ここでは test）が返るかを機械的に判定する前提の書き方です。対象サーバーが test を返さない構成だと、正常応答でも 0 になります。
+フレーム境界のシビアさ: 生のバイナリ列を手打ちしているため、長さフィールドや HPACK 長（\x11＝17バイトなど）が 1 バイトでもズレると、サーバー側でプロトコルエラー（PROTOCOL_ERROR / GOAWAY）になり、アプリ層の Host / :authority 検証まで到達しないことがあります。	
+
+2.11.4: go.mod 46行目で部品v0.55.0を使用。そのrequest.go 453行目で、/ で始まらないパスを拒否
+https://github.com/caddyserver/caddy/blob/v2.11.4/go.mod#L46
+https://github.com/golang/net/blob/v0.55.0/internal/httpcommon/request.go#L453
+2.11.3: go.mod 46行目で部品v0.53.0を使用。この処理は0件
+https://github.com/caddyserver/caddy/blob/v2.11.3/go.mod#L46

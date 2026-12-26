@@ -363,3 +363,26 @@ https://github.com/caddyserver/caddy/blob/v2.11.4/go.mod#L46
 https://github.com/golang/net/blob/v0.55.0/internal/httpcommon/request.go#L453
 2.11.3: go.mod 46行目で部品v0.53.0を使用。この処理は0件
 https://github.com/caddyserver/caddy/blob/v2.11.3/go.mod#L46
+
+
+⑥ 000 → 2.11.5〜2.11.6、400 で約60秒 → 2.11.7
+
+curl -sk --http1.1 -m 70 -o /dev/null -w '%{http_code} %{time_total}\n' -X POST -H 'Host;' -H 'Content-Length: 1000000' https://localhost:$P
+
+2.11.7: idletimeout.go 131〜144行目で期限を追加。時間はapp.go 939行目の1分
+https://github.com/caddyserver/caddy/blob/v2.11.7/modules/caddyhttp/idletimeout.go#L131-L144
+https://github.com/caddyserver/caddy/blob/v2.11.7/modules/caddyhttp/app.go#L939
+2.11.6: HandlerDone は0件	
+
+
+検証結果
+ポート	実際	 Via	 空Host	  ① 	②	    ③	    ④ 	   ⑤ 	   ⑥
+290	　　2.9.1	 なし	 200						
+2100	2.10.1	 あり	 200						
+2111	2.11.1	 あり	 400	 出る	出る	なし			
+2112	2.11.2	 あり	 400	 出る	出る	出る	出る		
+2113	2.11.3	 あり	 400	 出る	出る	出る	なし	1	
+2114	2.11.4	 あり	 400	 出る	出る	出る	なし	0	
+2116	2.11.6	 あり	 400	 出る	なし				           000
+2117	2.11.7	 あり	 400	 出る	なし				           60秒
+2118   2.11.8~9	 あり	 400	 なし			

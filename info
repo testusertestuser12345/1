@@ -1,0 +1,219 @@
+info
+------------------------------------------------------------------------------------------------------
+
+#!/usr/bin/env bash
+
+# start         bash install.sh <ip>
+# ssh           ssh -i ~/info/keys/info -p 2222 user@ip
+# sftp          sftp -P 2223 sftpuser@ip
+# sftp-upload   put <file_name>
+# sftp-download get <file_name>
+
+set -euo pipefail
+IP=${1:?"usage: bash install.sh 192.168.1.10"}
+SSH_USER=${SSH_USER:-u$(openssl rand -hex 4)}
+SFTP_USER=${SFTP_USER:-u$(openssl rand -hex 4)}
+for name in "$SSH_USER" "$SFTP_USER"; do
+  [[ "$name" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || { echo "invalid user name: $name" >&2; exit 1; }
+done
+
+mkdir -p ~/info/{sshd,keys,share}
+cd ~/info
+
+cat > docker-compose.yml <<'EOF'
+name: home-server
+
+services:
+  ssh:
+    build: ./sshd
+    image: home-server-sshd
+    restart: unless-stopped
+    environment:
+      ROLE: ssh
+      LOGIN_USER: ${SSH_USER}
+      PUID: ${PUID}
+      PGID: ${PGID}
+    ports:
+      - "${SSH_PORT}:22"
+    volumes:
+      - ./keys:/keys:ro
+      - ssh_home:/home
+      - ssh_hostkeys:/hostkeys
+      - ./share:/share
+
+  sftp:
+    build: ./sshd
+    image: home-server-sshd
+    restart: unless-stopped
+    environment:
+      ROLE: sftp
+      LOGIN_USER: ${SFTP_USER}
+      LOGIN_PASSWORD: ${SFTP_PASSWORD}
+      PUID: ${PUID}
+      PGID: ${PGID}
+    ports:
+      - "${SFTP_PORT}:22"
+    volumes:
+      - sftp_hostkeys:/hostkeys
+      - ./share:/chroot/share
+
+  hackmd:
+    image: hackmdio/hackmd:2.6.1
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CMD_DB_URL: postgres://hackmd:${DB_PASSWORD}@db/hackmd
+      CMD_SESSION_SECRET: ${SESSION_SECRET}
+      CMD_DOMAIN: ${SERVER_HOST}
+      CMD_PORT: ${HACKMD_PORT:-3000}
+      CMD_URL_ADDPORT: "true"
+      CMD_PROTOCOL_USESSL: "false"
+      CMD_USECDN: "false"
+      CMD_ALLOW_ANONYMOUS: "false"
+      CMD_ALLOW_ANONYMOUS_EDITS: "false"
+      CMD_ALLOW_ANONYMOUS_VIEWS: "false"
+      CMD_DEFAULT_PERMISSION: limited
+      CMD_ALLOW_EMAIL_REGISTER: ${HACKMD_ALLOW_REGISTER:-true}
+      CMD_ALLOW_GRAVATAR: "false"
+    ports:
+      - "${HACKMD_PORT:-3000}:${HACKMD_PORT:-3000}"
+    volumes:
+      - hackmd_uploads:/home/hackmd/app/public/uploads
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hackmd
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: hackmd
+    volumes:
+      - hackmd_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hackmd -d hackmd"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  ssh_home:
+  ssh_hostkeys:
+  sftp_hostkeys:
+  hackmd_uploads:
+  hackmd_db:
+EOF
+
+cat > sshd/Dockerfile <<'EOF'
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-server ca-certificates curl git less nano tmux vim-tiny \
+ && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+ && mkdir -p /run/sshd
+COPY entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["bash", "/entrypoint.sh"]
+EOF
+
+cat > sshd/entrypoint.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+: "${ROLE:?}" "${LOGIN_USER:?}" "${PUID:?}" "${PGID:?}"
+mkdir -p /run/sshd /hostkeys
+
+[ -f /hostkeys/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /hostkeys/ssh_host_ed25519_key
+
+old=$(getent passwd "$PUID" | cut -d: -f1 || true)
+if [ -n "$old" ] && [ "$old" != "$LOGIN_USER" ]; then userdel "$old"; fi
+getent group "$PGID" >/dev/null || groupadd -g "$PGID" appgroup
+
+cat > /etc/ssh/sshd_config <<CONF
+Port 22
+HostKey /hostkeys/ssh_host_ed25519_key
+PermitRootLogin no
+KbdInteractiveAuthentication no
+UsePAM no
+AllowUsers $LOGIN_USER
+MaxAuthTries 4
+ClientAliveInterval 60
+ClientAliveCountMax 3
+PrintMotd no
+CONF
+
+case "$ROLE" in
+ssh)
+  id "$LOGIN_USER" >/dev/null 2>&1 || useradd -m -u "$PUID" -g "$PGID" -s /bin/bash "$LOGIN_USER"
+  usermod -p '*' "$LOGIN_USER"
+  chown "$PUID:$PGID" "/home/$LOGIN_USER" /share
+  ln -sfn /share "/home/$LOGIN_USER/share"
+
+  : > /etc/ssh/authorized_keys
+  shopt -s nullglob
+  for f in /keys/*.pub; do
+    if ssh-keygen -l -f "$f" >/dev/null 2>&1; then
+      { tr -d '\r' < "$f"; echo; } >> /etc/ssh/authorized_keys
+      echo "registered: $(basename "$f")"
+    else
+      echo "skipped (not a public key): $(basename "$f")" >&2
+    fi
+  done
+  chmod 644 /etc/ssh/authorized_keys
+  cat >> /etc/ssh/sshd_config <<CONF
+PasswordAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/ssh/authorized_keys
+Subsystem sftp internal-sftp
+CONF
+  ;;
+sftp)
+  : "${LOGIN_PASSWORD:?}"
+  id "$LOGIN_USER" >/dev/null 2>&1 || useradd -M -d / -u "$PUID" -g "$PGID" -s /usr/sbin/nologin "$LOGIN_USER"
+  echo "$LOGIN_USER:$LOGIN_PASSWORD" | chpasswd
+  unset LOGIN_PASSWORD
+  chown root:root /chroot && chmod 755 /chroot
+  chown "$PUID:$PGID" /chroot/share
+  cat >> /etc/ssh/sshd_config <<CONF
+PasswordAuthentication yes
+PubkeyAuthentication no
+Subsystem sftp internal-sftp
+ChrootDirectory /chroot
+ForceCommand internal-sftp -d /share
+AllowTcpForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+CONF
+  ;;
+*) echo "unknown ROLE: $ROLE" >&2; exit 1 ;;
+esac
+
+exec /usr/sbin/sshd -D -e
+EOF
+
+[ -f keys/info ] || ssh-keygen -q -t ed25519 -N '' -C info -f keys/info
+
+[ -f .env ] || cat > .env <<EOF
+SERVER_HOST=$IP
+PUID=$([ "$(id -u)" -ge 1000 ] && id -u || echo 1000)
+PGID=$([ "$(id -u)" -ge 1000 ] && id -g || echo 1000)
+SSH_USER=$SSH_USER
+SSH_PORT=2222
+SFTP_USER=$SFTP_USER
+SFTP_PORT=2223
+SFTP_PASSWORD=$(openssl rand -hex 16)
+HACKMD_PORT=3000
+HACKMD_ALLOW_REGISTER=true
+DB_PASSWORD=$(openssl rand -hex 24)
+SESSION_SECRET=$(openssl rand -hex 32)
+EOF
+chmod 600 .env
+
+docker compose up -d --build --remove-orphans
+
+docker compose ps
+grep -E "^(SSH_USER|SFTP_USER|SFTP_PASSWORD)=" .env
+
+------------------------------------------------------------------------------------------------------
+
+

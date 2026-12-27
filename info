@@ -1084,6 +1084,8 @@ EOF
 
 ④DNS
 ------------------------------------------------------------------------------------------------------
+#./setup.sh DNS_HOST_ip domein IP domein IP
+#./setup.sh 192.168.45.123 test.com 10.10.10.10 op.com 20.20.20.20 san.com 30.30.30.30
 
 #!/bin/bash
 set -euo pipefail

@@ -1,0 +1,18 @@
+router
+https://github.com/pr0v3rbs/FirmAE/blob/master/scripts/network.sh#L62C1-L71C3
+止めるコマンド
+/firmadyne/busybox kill $(/firmadyne/busybox pidof network.sh)
+
+# 2. シェル用の31338番だけ許可して、残りを遮断
+iptables -F
+iptables -A INPUT  -p tcp --dport 31338 -j ACCEPT
+iptables -A OUTPUT -p tcp --sport 31338 -j ACCEPT
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -P OUTPUT DROP
+
+確認
+iptables -S
+
+もとに戻す
+iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT; iptables -F

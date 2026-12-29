@@ -381,3 +381,478 @@ esac
 
 
 
+ーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーーー
+
+
+
+構成
+偽シェルのCowrieと本物のOpenSSH
+
+bash setup-compare.sh            # 最新を取得して起動
+bash setup-compare.sh compare    # 24項目を比較
+bash setup-compare.sh down       # 停止
+
+ソース
+
+#!/usr/bin/env bash
+# 既定設定のCowrie(最新) と 本物3種(OpenSSH 9.2p1 / Dropbear / Twisted) を立て、コマンド単位で応答を比べる
+# 使い方: bash setup-compare.sh [up|compare|versions|logs|down]
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"; LAB="$HERE/cowrie-compare"
+die()  { echo "エラー: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 がありません。インストールしてください。"; }
+need docker; need python3; need ssh
+docker compose version >/dev/null 2>&1 || die "Docker Compose v2 がありません。"
+docker info >/dev/null 2>&1 || die "Dockerに接続できません。起動するか、sudo bash setup-compare.sh で実行してください。"
+
+make_files() {
+  mkdir -p "$LAB/real" "$LAB/dropbear" "$LAB/twisted" "$LAB/nuclei"
+  cat > "$LAB/docker-compose.yml" <<'EOF'
+name: cowrie-compare
+services:
+  cowrie:                        # ハニーポット。Telnetを有効にした以外は既定のまま
+    image: cowrie/cowrie:latest
+    environment: { COWRIE_TELNET_ENABLED: "yes" }
+    ports: ["127.0.0.1:2222:2222", "127.0.0.1:2223:2223"]
+    networks: [ lab ]
+  real:                          # 本物: Debian 12 の OpenSSH 9.2p1
+    build: { context: ./real, pull: true }
+    hostname: svr04
+    ports: ["127.0.0.1:3222:2222", "127.0.0.1:3223:2223"]
+    networks: [ lab ]
+  dropbear:                      # 本物: 別のSSH実装
+    build: { context: ./dropbear, pull: true }
+    ports: ["127.0.0.1:4222:2222"]
+    networks: [ lab ]
+  twisted:                       # 本物: Cowrieと同じ土台(Twisted)で、シェルは本物
+    build: { context: ./twisted, pull: true }
+    ports: ["127.0.0.1:5222:2222"]
+    networks: [ lab ]
+networks:
+  lab:
+    driver_opts: { com.docker.network.bridge.enable_ip_masquerade: "false" }
+EOF
+  cat > "$LAB/real/Dockerfile" <<'EOF'
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      openssh-server openssh-client inetutils-telnetd openbsd-inetd procps iproute2 login && \
+    mkdir -p /run/sshd && echo 'root:labpass-A1' | chpasswd && \
+    printf 'Port 2222\nPermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/lab.conf && \
+    echo '2223 stream tcp nowait root /usr/sbin/telnetd telnetd' > /etc/inetd.conf
+CMD ["sh","-c","/usr/sbin/inetd && exec /usr/sbin/sshd -D -e"]
+EOF
+  cat > "$LAB/dropbear/Dockerfile" <<'EOF'
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends dropbear-bin openssh-client && \
+    echo 'root:labpass-A1' | chpasswd && mkdir -p /etc/dropbear && usermod -s /bin/bash root
+CMD ["dropbear","-F","-E","-R","-p","2222"]
+EOF
+  cat > "$LAB/twisted/Dockerfile" <<'EOF'
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends python3-twisted python3-pyasn1 python3-appdirs openssh-client openssh-server && \
+    mkdir -p /keys && ssh-keygen -q -t ed25519 -N '' -f /keys/ssh_host_ed25519_key && \
+    ssh-keygen -q -t rsa -m PEM -N '' -f /keys/ssh_host_rsa_key && cp /etc/ssh/moduli /keys/ && \
+    echo 'root:labpass-A1' > /keys/pw && usermod -s /bin/bash root
+WORKDIR /tmp
+# Debianではコマンド名がtwistd3なので、名前に頼らずPythonから直接起動する
+CMD ["python3","-c","from twisted.scripts.twistd import run; run()","-n","--logfile=/tmp/twistd.log","--pidfile=","conch","-p","tcp:2222","-d","/keys","--auth","file:/keys/pw"]
+EOF
+  cat > "$LAB/nuclei/cowrie-kex.yaml" <<'EOF'
+id: cowrie-openssh-kex-contradiction
+info:
+  name: OpenSSH 9.0-9.8 banner with impossible algorithms (Cowrie)
+  author: lab
+  severity: info
+  description: Banner claims OpenSSH 9.0-9.8 but offers mlkem768 (added in 9.9) and cast128-cbc (removed in 7.6).
+  reference: [ "https://www.openssh.org/pq.html", "https://www.openssh.com/txt/release-7.6" ]
+tcp:
+  - inputs:
+      - { read: 64, name: banner }            # 先にバナーを読み切ってから送る
+      - { data: "SSH-2.0-OpenSSH_9.2p1\r\n" }
+    host: [ "{{Hostname}}" ]
+    port: 22
+    read-size: 4096
+    matchers-condition: and
+    matchers:
+      - { type: regex, part: raw, regex: [ 'SSH-2\.0-OpenSSH_9\.[0-8]' ] }
+      - { type: word, words: [ "mlkem768x25519-sha256", "cast128-cbc" ], condition: and }
+EOF
+  cat > "$LAB/nuclei/cowrie-lf.yaml" <<'EOF'
+id: cowrie-ssh-lf-only-error
+info:
+  name: SSH identification error ends with LF only (Cowrie)
+  author: lab
+  severity: info
+  description: OpenSSH ends this message with CRLF, Cowrie with LF.
+  reference: [ "https://github.com/cowrie/cowrie/blob/main/src/cowrie/ssh/transport.py" ]
+tcp:
+  - inputs:
+      - { read: 64, name: banner }            # 先にバナーを読み切ってから送る
+      - { data: "GET / HTTP/1.0\r\n\r\n" }
+    host: [ "{{Hostname}}" ]
+    port: 22
+    read-size: 1024
+    matchers:
+      - { type: regex, regex: [ 'Invalid SSH identification string\.\n' ] }
+EOF
+  cat > "$LAB/compare.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""1コマンドずつCowrieと本物3種に実行し、応答と誤反応を並べる(自分のラボ専用)
+使い方: python3 compare.py            全部
+        python3 compare.py --badpkt ポート   長さが不正なパケットを1回送る"""
+import json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, time
+H = "127.0.0.1"; HERE = os.path.dirname(os.path.abspath(__file__))
+T = {"Cowrie": (2222, 2223), "OpenSSH": (3222, 3223), "Dropbear": (4222, None), "Twisted": (5222, None)}
+def badpkt(port):
+    s = socket.create_connection((H, port), 5); s.settimeout(4); s.sendall(b"SSH-2.0-OpenSSH_9.2p1\r\n"); f = s.makefile("rb")
+    while not f.readline().startswith(b"SSH-"): pass
+    n, p = struct.unpack(">IB", f.read(5)); pay = f.read(n - 1)[:-p]; pad = 4
+    while (len(pay) + pad + 5) % 8 == 0 or pad % 2: pad += 1
+    s.sendall(struct.pack(">IB", len(pay) + pad + 1, pad) + pay + b"\0" * pad)
+    try: d = f.read1(300)
+    except OSError: d = b""
+    m = re.search(rb"bad packet mod[ -~]*?\)", d); return m[0].decode() if m else "(無言で切断)" if not d else repr(d[:40])
+if sys.argv[1:2] == ["--badpkt"]: print(badpkt(int(sys.argv[2]))); sys.exit()
+
+tmp = tempfile.TemporaryDirectory(); ask = os.path.join(tmp.name, "ask"); TOK = secrets.token_hex(6)
+with open(ask, "w") as f: f.write('#!/bin/sh\nprintf "%s\\n" "$HP_PW"\n')
+os.chmod(ask, 0o700)
+# sshは表示どおりのコマンドに、鍵の確認を省く設定とパスワード自動入力だけを足して実行する
+PRE = 'ssh(){ command ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o ConnectTimeout=6 "$@"; }\n'
+def run(cmd, pw="labpass-A1"):
+    env = {**os.environ, "HP_PW": pw, "SSH_ASKPASS": ask, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": os.environ.get("DISPLAY", ":0")}
+    r = subprocess.run(["bash", "-c", PRE + cmd], env=env, cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+    t = r.stdout.decode("utf-8", "replace"); return "\n".join(l for l in t.splitlines() if not l.startswith("Warning: Permanently added")).strip()
+BAN = {}
+def old(p):                       # 「9.9より古いOpenSSH」を名乗っているか
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", BAN[p]); return bool(m) and (int(m[1]), int(m[2])) < (9, 9)
+CWB = "https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/"; OS92 = "https://github.com/openssh/openssh-portable/blob/V_9_2_P1/"
+def L(url, a, b=None): return f"{url}#L{a}" + (f"-L{b}" if b else "") + f" ({a}{'-' + str(b) if b else ''}行)"
+CFG = CWB + "data/etc/cowrie.cfg.dist"; TR = CWB + "ssh/transport.py"
+R53 = "https://www.rfc-editor.org/rfc/rfc4253.txt"; R54 = "https://www.rfc-editor.org/rfc/rfc4254.txt"
+NT = "https://github.com/projectdiscovery/nuclei-templates/blob/38ca6523a992b3fd870f7bbc163236d91504f11a/network/honeypot/cowrie-ssh-honeypot-detect.yaml"
+NM = L("https://github.com/nmap/nmap/blob/8a229adbab13afbcbc0ccdc3d67091392ae92031/nmap-service-probes", 5329)
+TW = "https://github.com/twisted/twisted/blob/twisted-26.10.0/src/twisted/conch/ssh/"; BASH = "https://www.gnu.org/s/bash/manual/bash.html"
+LF = L(TR, 187) + " / 本物: " + L(OS92 + "kex.c", 1196)
+KEX = "追加後: " + L("https://github.com/openssh/openssh-portable/blob/V_9_9_P1/myproposal.h", 30) + " / 9.2の一覧: " + L(OS92 + "myproposal.h", 27, 37)
+CAST = "7.5にはある: " + L("https://github.com/openssh/openssh-portable/blob/V_7_5_P1/cipher.c", 105) + " / 9.2の一覧: " + L(OS92 + "cipher.c", 86, 111)
+ALG = "nmap -Pn -p {s} --script ssh2-enum-algos 127.0.0.1"
+def alg(*n): return lambda o, p: ("、".join(x for x in n if x in o) or "無し", old(p) and any(x in o for x in n))
+def has(s, yes=None): return lambda o, p: (yes or o[-90:] or "(無出力)", s in o)
+def nuc(o, p):                    # 3回分の出力から検出回数を数える
+    k = sum(bool(re.search(r"^\[cowrie-", x, re.M)) for x in o); return (f"検出 {k}/3回", k > 0)
+OFF = next((d + "/network/honeypot/cowrie-ssh-honeypot-detect.yaml" for d in map(os.path.expanduser, ("~/nuclei-templates", "~/.local/nuclei-templates"))
+            if os.path.exists(d + "/network/honeypot/cowrie-ssh-honeypot-detect.yaml")), None)
+NU = "nuclei -duc -ni -silent -nc -u 127.0.0.1:%s -t %s"
+S = "ssh -p {s} root@127.0.0.1 "
+# (道具, 強さ, 名前, コマンド, 判定(出力,ポート)->(見せる値, 怪しいか), 理由, 根拠)
+C = [
+ ("curl","-","バナー","curl -s -m 2 telnet://127.0.0.1:{s} | head -1",lambda o,p:(o.split("\n")[0][:60],False),"名乗りの確認。証拠にはしない",L(CFG, 765)),
+ ("curl","中","HTTPを送り、末尾の改行を見る","curl -s --http0.9 -m 4 http://127.0.0.1:{s}/ | tail -c 9 | od -An -c",lambda o,p:(" ".join(o.split())[-24:],bool(re.search(r"g\s+\.\s+\\n",o))),"本物は \\r\\n。Cowrieは文言だけまねた",LF),
+ ("nc","中","版2.2を名乗る","printf 'SSH-2.2-test\\r\\n' | nc -w 2 127.0.0.1 {s} | tail -n +2 | head -c 60 | tr -c '[:print:]' '.'",has("major versions differ"),"メジャー版は同じ2なのに拒否する (4.2節)","Cowrie: " + L(TR, 144) + " / 規格 4.2節 p.4: " + R53 + " (217行)"),
+ ("nc","中","版1337を名乗る","printf 'SSH-1337-test\\r\\n' | nc -w 2 127.0.0.1 {s} | tail -n +2 | head -c 60 | tr -c '[:print:]' '.'",has("major versions differ"),"最新のCowrieは本物と同じ文言を返すようになった",L(TR, 187) + " / 本物: " + L(OS92 + "kex.c", 1365)),
+ ("nc","中","Telnetの最初の12バイト","(sleep 2) | nc -w 3 127.0.0.1 {t} | head -c 12 | od -An -tx1",lambda o,p:(" ".join(o.split())[:36],o.split()[:4]==["ff","fd","1f","6c"]),"交渉1個だけで login: を出す",L(CWB + "telnet/userauth.py", 68) + "、76行"),
+ ("python","中","長さが不正なパケット","python3 compare.py --badpkt {s}",has("bad packet mod"),"Twistedの文言。長さは8の倍数 (6節)",L(TW + "transport.py", 695, 699) + " / 規格 6節 p.8: " + R53 + " (409-410行)"),
+ ("nmap","中","SSHの版検出","nmap -Pn -sV -p {s} 127.0.0.1 | grep ' open '",lambda o,p:(" ".join(o.split()[3:])[:60],"owrie" in o),"バナーを読むだけなので見破れない","https://nmap.org/man/man-version-detection.html"),
+ ("nmap","中","Telnetの版検出","nmap -Pn -sV -p {t} 127.0.0.1 | grep ' open '",lambda o,p:(" ".join(o.split()[2:])[:60],"owrie" in o),"Nmapの照合規則に一致",NM),
+ ("nmap","強","mlkem768x25519 (新しすぎる)",ALG,alg("mlkem768x25519-sha256"),"OpenSSH 9.9で追加。9.2を名乗るのと矛盾",KEX),
+ ("nmap","強","cast128-cbc (古すぎる)",ALG,alg("cast128-cbc"),"OpenSSH 7.6で廃止。9.2を名乗るのと矛盾",CAST + " / Cowrie: " + L(CFG, 784)),
+ ("nmap","強","hmac-sha2-384",ALG,alg("hmac-sha2-384"),"本物に無く、Cowrieの設定に書かれた方式","Cowrie: " + L(CFG, 801) + " / 9.2の一覧: " + L(OS92 + "mac.c", 58, 80)),
+ ("nuclei","中","公式テンプレート",NU%("{s}",OFF or "(未取得)cowrie-ssh-honeypot-detect.yaml"),nuc,"版1337への古い応答を探す。最新のCowrieはもう返さない",L(NT, 17) + "、32-33行"),
+ ("nuclei","強","自作: 暗号方式の矛盾",NU%("{s}","nuclei/cowrie-kex.yaml"),nuc,"9.xの名乗り + mlkem + cast128 が同時に出る",KEX),
+ ("nuclei","中","自作: 改行コード",NU%("{s}","nuclei/cowrie-lf.yaml"),nuc,"末尾が \\n だけ",LF),
+ ("ssh","中","ssh-rsaだけで接続","ssh -p {s} -o HostKeyAlgorithms=ssh-rsa root@127.0.0.1 true",lambda o,p:("拒否" if "no matching host key" in o else "受け入れる","no matching host key" not in o and bool(re.search(r"OpenSSH_(9|8\.[89])",BAN[p]))),"8.8以降を名乗るのに古い署名に応じる","Cowrie: " + L(CFG, 736) + " / 9.2の既定: " + L(OS92 + "myproposal.h", 41, 57)),
+ ("ssh","強","乱数のID・パスワード","ssh -p {s} "+"u"+TOK+"@127.0.0.1 'echo LOGIN-OK'",lambda o,p:("入れた" if "LOGIN-OK" in o else "拒否","LOGIN-OK" in o),"存在しない利用者が通る",L(CWB + "data/etc/userdb.example", 22)),
+ ("shell","強","sha256sum",S+"'printf abc | sha256sum'",lambda o,p:(o[:20] or "(無出力)","ba7816bf8f01cfea" not in o),"abcの値は ba7816bf… と決まっている","https://www.gnu.org/software/coreutils/sha256sum (6.7節)"),
+ ("shell","強","ls と wc の大きさ",S+"'ls -l /bin/ls; wc -c /bin/ls'",None,"同じファイルなのに食い違う","実測(本物との比較)"),
+ ("shell","強","/tmp に書いて再接続",S+"'echo "+TOK+" > /tmp/hp'; "+S+"'cat /tmp/hp; rm -f /tmp/hp'",lambda o,p:("残る" if TOK in o else "消える",TOK not in o),"接続ごとに偽のファイルが作り直される","実測(本物との比較)"),
+ ("shell","中","波かっこ展開",S+"'echo a{{1..3}}'",lambda o,p:(o[:20],o!="a1 a2 a3"),"bashなら必ず展開する (3.5.1)",BASH + " (3.5.1節)"),
+ ("shell","中","trap",S+"\"trap 'echo T' EXIT\"",lambda o,p:(o[-40:],"not found" in o),"bashの組込み機能が無い (4.1)",BASH + " (4.1節)"),
+ ("shell","中","awk",S+"\"awk 'BEGIN{{print 6*7}}'\"",lambda o,p:(o[:20] or "(無出力)",o!="42"),"エラーも結果も出ない","実測(本物との比較)"),
+ ("shell","弱","ssh -V",S+"'ssh -V'",lambda o,p:(o.split(",")[0][:40],"OpenSSH_7.9" in o),"バナーは9.2なのに7.9と答える",L(CFG, 656) + "、765行"),
+ ("shell","中","返事の順番","ssh -vvv -p {s} root@127.0.0.1 'echo hi' 2>&1 | grep -o 'receive packet: type 9[89]' | head -2",lambda o,p:("→".join(re.findall(r"9[89]",o)),re.findall(r"9[89]",o)[:2]==["98","99"]),"終了通知(98)が受理(99)より先 (5.4・6.10節)",R54 + " (5.4節 513・527行、6.10節 807-819行)"),
+ ("shell","中","計算式",S+"'echo $((712*177+50))'",lambda o,p:(o[:20],o!="126074"),"3.1.4では失敗した目印。最新版では直っている","https://isc.sans.edu/diary/33546"),
+]
+def size(o, p):
+    n = [x or y for x, y in re.findall(r"^-\S+\s+\d+\s+\S+\s+\S+\s+(\d+)|^(\d+) /bin/ls", o, re.M)]
+    return (f"ls={n[0]} wc={n[1]}", n[0] != n[1]) if len(n) == 2 else (o[:40], None)
+rows, live = [], {}
+for n, (p, _) in T.items():
+    try:
+        s = socket.create_connection((H, p), 3); s.settimeout(3); BAN[p] = s.makefile("rb").readline().decode("latin-1").strip(); s.close(); live[n] = T[n]
+    except OSError: print(f"注意: {n} (ポート{p}) が応答しないため除きます")
+if "Cowrie" not in live or "OpenSSH" not in live: sys.exit("CowrieとOpenSSHの両方が必要です。先に起動してください。")
+for n, (p, _) in live.items():           # シェル検査の前提: 正しい資格情報で入れて、出力が届くこと
+    if "ctl-ok" not in run(f"ssh -p {p} root@127.0.0.1 'echo ctl-ok'"): sys.exit(f"中止: {n} で echo の結果が届きません。先にこれを直してください。")
+for tool, power, name, cmd, judge, why, url in C:
+    res = {}
+    for n, (s, t) in live.items():
+        if "{t}" in cmd and not t: res[n] = ("対象外", None); continue
+        if tool in ("nmap", "nuclei", "nc", "curl") and not shutil.which(tool): res[n] = (f"{tool}なし", None); continue
+        if "未取得" in cmd: res[n] = ("公式テンプレート未取得", None); continue
+        try:
+            o = [run(cmd.format(s=s, t=t)) for _ in range(3)] if tool == "nuclei" else run(cmd.format(s=s, t=t), secrets.token_urlsafe(15) if "乱数" in name else "labpass-A1")
+            res[n] = (judge or size)(o, s)
+        except Exception as x: res[n] = (f"失敗:{type(x).__name__}", None)
+    for n, (p, _) in live.items():       # 相手が止まると無出力を「怪しい」と誤るので、毎回生存を確かめる
+        for i in range(5):
+            try: socket.create_connection((H, p), 3).close(); break
+            except OSError: time.sleep(1)
+        else: sys.exit(f"中止: {n} が測定中に止まりました。結果は無効です。bash setup-compare.sh で起動し直してください。")
+    fp = [n for n in res if n != "Cowrie" and res[n][1]]; base = [n for n in res if n != "Cowrie" and res[n][1] is not None]; hit = res["Cowrie"][1]
+    conf = "参考" if power == "-" else "－" if hit is None or not base else "使えない" if not hit else "低" if fp or "検出 1/3" in res["Cowrie"][0] or "検出 2/3" in res["Cowrie"][0] else {"強": "高", "中": "中"}.get(power, "低")
+    rows.append(dict(tool=tool, name=name, command=cmd.format(s=2222, t=2223), results={n: v[0] for n, v in res.items()}, hit=hit, false_hits=fp, tested=len(base), confidence=conf, why=why, url=url))
+    print(f"\n[{tool}] {name}   確度: {conf} (本物での誤反応 {len(fp)}/{len(base)}{' ' + '・'.join(fp) if fp else ''})\n  $ {rows[-1]['command']}")
+    for n, v in res.items(): print(f"    {n:<9}{'●' if v[1] else '　'} {v[0]}")
+    print(f"  理由: {why}\n  根拠: {url}", flush=True)
+cnt = {k: sum(r["confidence"] == k for r in rows) for k in ("高", "中", "低", "使えない", "参考", "－")}
+end = "確度の内訳: " + " / ".join(f"{k} {v}" for k, v in cnt.items() if v); print("\n" + "=" * 50 + "\n" + end)
+os.makedirs(HERE + "/results", exist_ok=True); e = lambda x: str(x).replace("|", "\\|").replace("\n", " ")
+def ver(c, pat):
+    try: return re.search(pat, subprocess.run(c, capture_output=True, text=True).stdout + subprocess.run(c, capture_output=True, text=True).stderr)[0]
+    except Exception: return c[0] + " なし"
+with open(HERE + "/results/compare.md", "w") as f:
+    f.write(f"# コマンド単位の比較結果\n\n測定: {time.strftime('%Y-%m-%d %H:%M %z')} / {ver(['nmap','--version'], 'Nmap version [0-9.A-Z]+')} / {ver(['curl','--version'], 'curl [0-9.]+')} / {ver(['nuclei','-version'], r'Version: *v?[0-9.]+')}\n\n")
+    f.write("確度: 高=理由が強く、本物での誤反応0 / 中=誤反応0だが、実装の違いにとどまる / 低=誤反応あり、または根拠が弱い / 使えない=Cowrieで反応しない\n\n" + end + "\n")
+    for r in rows:
+        f.write(f"\n## {r['tool']}: {r['name']}\n\n```\n{r['command']}\n```\n\n| {' | '.join(r['results'])} |\n|{'---|' * len(r['results'])}\n| {' | '.join(e(v) for v in r['results'].values())} |\n\n- 確度: **{r['confidence']}** (誤反応 {len(r['false_hits'])}/{r['tested']}{' ' + '・'.join(r['false_hits']) if r['false_hits'] else ''})\n- 理由: {r['why']}\n- 根拠: {r['url']}\n")
+json.dump(rows, open(HERE + "/results/compare.json", "w"), ensure_ascii=False, indent=1); print("保存先: results/compare.md")
+PYEOF
+}
+
+banner() {   # ポートのSSHバナーを1行返す(最大60秒待つ)
+  python3 - "$1" <<'PY'
+import socket, sys, time
+for _ in range(20):
+    try:
+        s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 2); s.settimeout(2)
+        b = s.makefile("rb").readline().decode().strip(); s.close()
+        if b.startswith("SSH-"): print(b); sys.exit(0)
+    except OSError: pass
+    time.sleep(1)
+sys.exit(1)
+PY
+}
+have() { [ -f "$LAB/docker-compose.yml" ] || die "先に bash setup-compare.sh を実行してください。"; cd "$LAB"; }
+versions() {
+  local x; for x in "cowrie 2222" "real 3222" "dropbear 4222" "twisted 5222"; do
+    set -- $x; printf '  %-9s %s\n' "$1" "$(banner "$2" || echo '応答なし')"; done
+  echo "  Cowrieのイメージ: $(docker image inspect cowrie/cowrie:latest -f '{{join .RepoDigests " "}} (作成 {{.Created}})' 2>/dev/null || echo 不明)"
+}
+
+case "${1:-up}" in
+  up)
+    make_files; cd "$LAB"
+    echo "最新のイメージを取得しています..."
+    docker compose pull cowrie
+    docker compose up -d --build --remove-orphans cowrie real
+    local_fail=""
+    for x in dropbear twisted; do        # 対照。失敗しても比較自体は続けられる
+      docker compose up -d --build "$x" || local_fail="$local_fail $x"
+    done
+    [ -z "$local_fail" ] || echo "注意: 対照の$local_fail が起動できませんでした。残りで比較できます。"
+    versions
+    command -v nuclei >/dev/null 2>&1 || echo "  nucleiがありません。Kaliなら: sudo apt install nuclei && nuclei -update-templates"
+    echo "起動完了。次は bash setup-compare.sh compare" ;;
+  compare)  have; python3 compare.py; versions > results/versions.txt; echo "場所: $LAB/results" ;;
+  versions) have; versions ;;
+  logs)     have; docker compose logs --tail 100 "${2:-cowrie}" ;;
+  down)     have; docker compose down ;;
+  *) echo "使い方: bash setup-compare.sh [up|compare|versions|logs|down]" >&2; exit 2 ;;
+esac
+
+
+
+
+1. 構成
+yaml
+services:
+  cowrie:      # ハニーポット。Telnetを有効にした以外は既定のまま
+    image: cowrie/cowrie:latest
+    environment: { COWRIE_TELNET_ENABLED: "yes" }
+    ports: ["127.0.0.1:2222:2222", "127.0.0.1:2223:2223"]
+  real:        # 本物: Debian 12 の OpenSSH 9.2p1
+    ports: ["127.0.0.1:3222:2222", "127.0.0.1:3223:2223"]
+  dropbear:    # 本物: 別のSSH実装
+    ports: ["127.0.0.1:4222:2222"]
+  twisted:     # 本物のシェル + Cowrieと同じ土台
+    ports: ["127.0.0.1:5222:2222"]
+
+（要点の抜粋です。全文はファイルにあります）
+
+bash setup-compare.sh down      # 旧版を止める
+sudo apt install nuclei && nuclei -update-templates
+bash setup-compare.sh           # 起動
+bash setup-compare.sh compare   # 検証（数分）
+2. 確度の決め方
+
+本物3種にも同じコマンドを打ち、誤反応を数えます。
+
+高：本物では起きない矛盾で、誤反応0
+中：誤反応0だが、実装の違いにとどまる
+低：誤反応がある、または根拠が弱い
+使えない：Cowrieで反応しない
+3. コマンド別の結果
+
+ポートを3222に変えると、本物で試せます。
+
+nmap
+
+nmap -Pn -p 2222 --script ssh2-enum-algos 127.0.0.1
+nmap -Pn -sV -p 2222 127.0.0.1
+nmap -Pn -sV -p 2223 127.0.0.1
+見る所	Cowrie	本物	確度	根拠
+mlkem768x25519	あり	なし	高	OpenSSH：9.9で追加
+cast128-cbc	あり	なし	高	7.6：CASTを削除
+hmac-sha2-384	あり	なし	高	Cowrieの設定
+SSHの版	OpenSSH 9.2p1	OpenSSH	使えない	名乗りがそのまま表示される
+Telnetの版	Cowrie Honeypot	特定できず	中	Nmapの照合規則
+
+nuclei（3回ずつ実行）
+
+nuclei -u 127.0.0.1:2222 -t ~/nuclei-templates/network/honeypot/cowrie-ssh-honeypot-detect.yaml
+nuclei -u 127.0.0.1:2222 -t cowrie-compare/nuclei/cowrie-kex.yaml
+nuclei -u 127.0.0.1:2222 -t cowrie-compare/nuclei/cowrie-lf.yaml
+テンプレート	Cowrie	OpenSSH	Twisted	確度
+公式	0/3	0/3	2/3	使えない
+自作：暗号方式の矛盾	3/3	0/3	0/3	高
+自作：改行コード	3/3	0/3	0/3	中
+
+公式は「版1337」を名乗り、古いエラー文を探します。別の検出ツールでも、Cowrie 3.1.3は不正な版にOpenSSHと同じ文言を返すと報告されています。 github
+
+curl / nc
+
+curl -s --http0.9 -m 4 http://127.0.0.1:2222/ | tail -c 9 | od -An -c
+printf 'SSH-2.2-test\r\n' | nc -w 2 127.0.0.1 2222 | strings
+(sleep 2) | nc -w 3 127.0.0.1 2223 | head -c 12 | od -An -tx1
+検査	Cowrie	本物	確度	根拠
+末尾の改行	\n	\r\n	中	transport.py
+版2.2	拒否	続行	中	RFC 4253 4.2節
+Telnet	すぐ login:	交渉が続く	中	実測
+
+ssh
+
+ssh -p 2222 -o HostKeyAlgorithms=ssh-rsa root@127.0.0.1
+ssh -p 2222 u8f3a91c@127.0.0.1                      # でたらめなID・パスワード
+ssh -p 2222 root@127.0.0.1 'printf abc | sha256sum'
+ssh -p 2222 root@127.0.0.1 'ls -l /bin/ls; wc -c /bin/ls'
+ssh -p 2222 root@127.0.0.1 'echo a{1..3}'
+検査	Cowrie	本物	確度	根拠
+ssh-rsa のみ	応じる	拒否	中	8.8：既定で無効
+でたらめなID	入れる	拒否	高	userdb.example
+sha256sum	無出力	ba7816bf…	高	GNU
+ファイルサイズ	151344と336	一致	高	実測
+波かっこ	a{1..3}	a1 a2 a3	中	Bash 3.5.1
+
+残りの項目は cowrie-compare/results/compare.md に出ます。
+
+4. まとめ
+
+内訳は高8、中10、低2、使えない4、参考1で、2回とも同じでした。「長さが不正なパケット」はTwistedでも反応したため、確度は「低」です。
+
+確度は確率ではありません。 本物3種での誤反応にもとづく目安です。「精度○%」と書くには、対象をもっと増やす必要があります
+値は代用イメージでの実測です。 本物側はOpenSSH 9.6でした。公式イメージと9.2p1、Debian版のTwistedでは未確認なので、論文にはそちらの結果を使ってください
+
+
+
+
+根拠のURLと行番号
+
+行番号がずれないよう、版を固定したURLにしました。画面と compare.md にも同じ形で出ます。
+
+① mlkem768x25519 がある（確度：高）
+
+9.9で既定の一覧に入っている: 30行
+https://github.com/openssh/openssh-portable/blob/V_9_9_P1/myproposal.h#L30
+9.2の一覧には無い: 27-37行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/myproposal.h#L27-L37
+
+② cast128-cbc がある（高）
+
+Cowrieの設定: 784行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L784
+7.5にはあった: 105行
+https://github.com/openssh/openssh-portable/blob/V_7_5_P1/cipher.c#L105
+9.2の一覧には無い: 86-111行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/cipher.c#L86-L111
+
+③ hmac-sha2-384 がある（高）
+
+Cowrieの設定: 801行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L801
+9.2の一覧には無い: 58-80行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/mac.c#L58-L80
+
+④ でたらめなID・パスワードで入れる（高）
+
+「*:x:*」で全員を許可: 22行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/userdb.example#L22
+
+⑤ curlで見た改行の違い（中）
+
+Cowrieは「\n」: 187行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/ssh/transport.py#L187
+本物は「\r\n」: 1196行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/kex.c#L1196
+
+⑥ 版2.2を拒否する（中）
+
+Cowrieの応答: 144行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/ssh/transport.py#L144
+規格 4.2節、4ページ、217行
+https://www.rfc-editor.org/rfc/rfc4253.txt
+
+⑦ ssh-rsa だけの接続に応じる（中）
+
+Cowrieの設定: 736行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist#L736
+9.2の既定には無い: 41-57行
+https://github.com/openssh/openssh-portable/blob/V_9_2_P1/myproposal.h#L41-L57
+
+⑧ NmapがTelnetをCowrieと表示する（中）
+
+照合規則: 5329行（Nmap 7.94では5257行）
+https://github.com/nmap/nmap/blob/8a229adbab13afbcbc0ccdc3d67091392ae92031/nmap-service-probes#L5329
+Cowrieの「login: 」: 68行
+https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/telnet/userauth.py#L68
+
+⑨ nucleiの公式テンプレート（使えない）
+
+送る文字: 17行、探す文言: 32-33行
+https://github.com/projectdiscovery/nuclei-templates/blob/38ca6523a992b3fd870f7bbc163236d91504f11a/network/honeypot/cowrie-ssh-honeypot-detect.yaml#L17
+
+⑩ 長さが不正なパケット（低：Twistedも反応）
+
+Twistedのエラー文: 695-699行
+https://github.com/twisted/twisted/blob/twisted-26.10.0/src/twisted/conch/ssh/transport.py#L695-L699
+規格 6節、8ページ、409-410行
+https://www.rfc-editor.org/rfc/rfc4253.txt
+
+行番号を示せないもの
+
+sha256sum：6.7節。https://www.gnu.org/software/coreutils/sha256sum
+波かっこ：3.5.1節、trap：4.1節。https://www.gnu.org/s/bash/manual/bash.html
+ファイルサイズの食い違い、/tmp の消失、awk：文献ではなく、本物と比べた実測が根拠です
+
+①〜③と⑤は、CowrieとOpenSSHの両方のソースコードを根拠にできるので、論文では特に強い材料です。RFCの行番号はUbuntuの配布版で数えたため、引用には節とページを使ってください。
+
+起動したら、最後に出る4台のバナーの表示を送ってください。twisted が「応答なし」でなければ成功です。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

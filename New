@@ -16,3 +16,368 @@ iptables -S
 
 もとに戻す
 iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -P OUTPUT ACCEPT; iptables -F
+
+
+Cowrie
+
+
+概要
+ハニーポット
+Cowrieは中〜高インタラクションのSSHおよびTelnetハニーポット
+ブルートフォース攻撃とシェルの相互作用を記録するために設計
+無料のオープンソースで、最新版は3.1.14
+SSHとTelnet（遠隔操作の入口）のサーバーになりすまします。
+攻撃者は侵入に成功したと思いますが、標準設定で触っているのはPythonで作られた偽のLinux
+前身は「Kippo」というハニーポットで、現在はMichel Oosterhof氏が管理
+根拠：https://github.com/cowrie/cowrie/blob/main/README.rst
+
+バージョン
+| 版 | 時期 | 主な点 |
+| --- | --- | --- |
+| 3.1.14 | 2026年12月 | 最新。GitHubでの公開は12月28日 |
+| 3.1.0 | 2026年10月 | Python 3.10が対象外に。3.11以上が必要 |
+| 3.0.0 | 2026年5月 | cowrie initを追加、フォルダ構成を変更 |
+| 2.0.0 | 2019年10月 | 2系の開始 |
+| 1.0.0-alpha | 2015年8月 | 最初のタグ |
+
+更新　根拠　https://github.com/cowrie/cowrie/releases/tag/v3.1.14
+
+
+機能
+動作モードは3つ
+shell（標準）: 偽のLinuxで応答します。初めてならこれです。
+proxy: 本物のサーバーや仮想マシンへ中継し、やり取りを記録します。
+llm（実験的）: 生成AIが応答を作
+
+
+記録できるもの
+試されたIDとパスワード
+打たれたコマンド（playlogで動画のように再生できます）
+攻撃者がwgetやcurl、SFTPで持ち込んだファイル
+ログはJSON形式で、Splunk、Elasticsearch、Slackなどにも送れます
+
+LLM　https://github.com/cowrie/cowrie/blob/main/docs/LLM.rst
+プラグイン　https://github.com/cowrie/cowrie/tree/main/src/cowrie/output
+
+
+目的
+公式が挙げる目的は、総当たり攻撃と、侵入後の操作を記録することです。実際には次のような使い方ができます。
+狙われやすいIDやパスワードを知る
+マルウェアの検体を集める
+攻撃元の情報を防御に生かす
+攻撃の手口を学ぶ
+
+
+
+1. 構成
+攻撃役（自分のPC）
+   │ SSH 2222 / Telnet 2223
+   ▼
+Cowrie ──中継──▶ 裏サーバー（Debian 12・本物のシェル）
+   │ ログ
+   ▼
+Filebeat ─▶ Elasticsearch ─▶ Kibana（画面 5601）
+部品	役割
+Cowrie	おとり。通信を裏へ渡し、ID・パスワードとコマンドを記録
+裏サーバー	コマンドを実際に実行。ネットにもホストPCにも出られない
+Filebeat	ログをElasticsearchへ送る
+Elasticsearch	ログを保存・検索
+Kibana	ログをブラウザで見る
+
+2. 構成の根拠
+決めたこと	根拠
+裏に本物を置いて中継する	公式 Using the Proxy 冒頭：本物の環境を裏に置くと高対話型になる
+裏サーバーを自分で用意する	同「Choosing a Backend」：simple は自前のマシンを使う方式
+裏を外部から切り離す	同ページの警告：ネット接続を制限し、LANから分離する
+Elasticで記録を見る	公式 ELKの手順：Elasticsearch、Logstash、Kibanaを使う
+
+次の3つは公式どおりではなく、私の判断です。
+裏サーバーを仮想マシンではなくコンテナにした（手軽に再現するため）
+Logstashを省いた（メモリ節約のため）
+Elasticの認証を切った（自分のPC内だけで使うため）
+3. 起動方法
+
+必要なのはDocker（Compose v2）、python3、curlと、空きメモリ4GB以上です。
+① 前回のラボを止める（ポートが重なるため。setup.sh のあるフォルダで）
+bash setup.sh down
+② 起動する（setup-relay.sh を置いたフォルダで）
+bash setup-relay.sh
+
+見たいもの	検索欄に入れる文字
+打たれたコマンド	cowrie.eventid : "cowrie.command.input"
+ログインの試行	cowrie.eventid : cowrie.login.*
+
+
+
+setup-relay.sh 起動はbashをつける
+
+
+
+
+#!/usr/bin/env bash
+# Cowrie(中継・おとり) + 裏の本物サーバー + Elasticsearch / Kibana
+# 使い方: bash setup-relay.sh [up|lite|commands|logins|status|logs|down|clean]
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LAB="$HERE/cowrie-relay"
+ES=http://127.0.0.1:9200
+KB=http://127.0.0.1:5601
+STACK_VERSION="${STACK_VERSION:-9.6.0}"      # Elasticの版。例: STACK_VERSION=9.5.9 bash setup-relay.sh
+die()  { echo "エラー: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 がありません。インストールしてください。"; }
+api()  { curl -sS --noproxy 127.0.0.1 --max-time 20 "$@"; }
+
+need docker; need python3; need curl
+docker compose version >/dev/null 2>&1 || die "Docker Compose v2 がありません。"
+docker info >/dev/null 2>&1 || die "Dockerに接続できません。起動するか、sudo bash setup-relay.sh で実行してください。"
+
+# ---------- 1. ファイルを作る ----------
+make_files() {
+  mkdir -p "$LAB/backend" "$LAB/filebeat"
+  if [ ! -f "$LAB/.env" ]; then              # 裏サーバーのパスワードは初回に乱数で作る
+    (umask 077; echo "BACKEND_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(16))')" > "$LAB/.env")
+  fi
+  cat > "$LAB/docker-compose.yml" <<'EOF'
+name: cowrie-relay
+services:
+  cowrie:                                    # 表: 攻撃者が触る。通信を裏へ中継し、記録する
+    image: cowrie/cowrie:latest
+    environment:
+      COWRIE_HONEYPOT_HOSTNAME: svr04
+      COWRIE_HONEYPOT_BACKEND: proxy         # 偽シェルではなく中継モード
+      COWRIE_PROXY_BACKEND: simple           # 裏サーバーは自分で用意したもの
+      COWRIE_PROXY_BACKEND_SSH_HOST: backend
+      COWRIE_PROXY_BACKEND_SSH_PORT: "22"
+      COWRIE_PROXY_BACKEND_TELNET_HOST: backend
+      COWRIE_PROXY_BACKEND_TELNET_PORT: "23"
+      COWRIE_PROXY_BACKEND_USER: root
+      COWRIE_PROXY_BACKEND_PASS: ${BACKEND_PASS}
+      COWRIE_PROXY_TELNET_USERNAME_PROMPT_REGEX: '(\n|^)svr04 login: .*'
+      COWRIE_TELNET_ENABLED: "yes"
+    ports: ["127.0.0.1:2222:2222", "127.0.0.1:2223:2223"]
+    volumes: [ "cowrie-var:/cowrie/cowrie-git/var" ]
+    networks: [ front, back ]
+    depends_on: [ backend ]
+    restart: unless-stopped
+  backend:                                   # 裏: 本物のDebian。Cowrieからしか届かない
+    build:
+      context: ./backend
+      args: { BACKEND_PASS: "${BACKEND_PASS}" }
+    hostname: svr04
+    networks: [ back ]
+    cap_drop: [ ALL ]
+    cap_add: [ CHOWN, SETUID, SETGID, SYS_CHROOT, DAC_OVERRIDE, FOWNER, KILL, AUDIT_WRITE, NET_BIND_SERVICE ]
+    security_opt: [ "no-new-privileges:true" ]
+    pids_limit: 200
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    profiles: [ elastic ]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"        # 自分のPC内だけで使う前提
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ports: ["127.0.0.1:9200:9200"]
+    volumes: [ "es-data:/usr/share/elasticsearch/data" ]
+    networks: [ log ]
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    profiles: [ elastic ]
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      TELEMETRY_OPTIN: "false"
+      I18N_LOCALE: ja-JP
+    ports: ["127.0.0.1:5601:5601"]
+    networks: [ log ]
+  filebeat:                                  # Cowrieのログを読んでElasticsearchへ送る
+    image: docker.elastic.co/beats/filebeat:${STACK_VERSION}
+    profiles: [ elastic ]
+    user: root
+    command: [ "-e", "--strict.perms=false" ]
+    volumes:
+      - ./filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - cowrie-var:/cowrie-var:ro
+      - filebeat-data:/usr/share/filebeat/data
+    networks: [ log ]
+networks:
+  front:
+    driver_opts: { com.docker.network.bridge.enable_ip_masquerade: "false" }
+  back:                                      # 外部にもホストにも出られない
+    internal: true
+    driver_opts: { com.docker.network.bridge.inhibit_ipv4: "true" }
+  log:
+    driver_opts: { com.docker.network.bridge.enable_ip_masquerade: "false" }
+volumes: { cowrie-var: {}, es-data: {}, filebeat-data: {} }
+EOF
+  cat > "$LAB/backend/Dockerfile" <<'EOF'
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      openssh-server inetutils-telnetd openbsd-inetd procps iproute2 login
+ARG BACKEND_PASS
+RUN mkdir -p /run/sshd /srv/backup && echo "root:${BACKEND_PASS}" | chpasswd && \
+    printf 'PermitRootLogin yes\nPasswordAuthentication yes\nAllowTcpForwarding no\nX11Forwarding no\n' > /etc/ssh/sshd_config.d/lab.conf && \
+    echo '23 stream tcp nowait root /usr/sbin/telnetd telnetd' > /etc/inetd.conf && \
+    printf -- '-- DUMMY DATA (honeypot lab)\nINSERT INTO users VALUES (1,"dummy","dummy@example.com");\n' > /srv/backup/db_dump.sql
+CMD ["sh","-c","/usr/sbin/inetd && exec /usr/sbin/sshd -D -e"]
+EOF
+  cat > "$LAB/filebeat/filebeat.yml" <<'EOF'
+filebeat.inputs:
+  - type: filestream
+    id: cowrie
+    paths: [ "/cowrie-var/log/cowrie/cowrie.json*" ]
+    file_identity.native: ~                  # 既定の方式は1024バイト未満のログを読まないため変更
+    prospector.scanner.fingerprint.enabled: false
+    parsers:
+      - ndjson: { target: cowrie, add_error_key: true }
+processors:
+  - timestamp:
+      field: cowrie.timestamp
+      layouts: [ "2006-01-02T15:04:05.999999Z" ]
+      test: [ "2026-12-29T12:00:00.123456Z" ]
+  - drop_fields: { fields: [ agent, ecs, input, log, host ], ignore_missing: true }
+setup.ilm.enabled: false
+setup.template.enabled: false
+setup.template.name: cowrie
+setup.template.pattern: "cowrie-*"
+output.elasticsearch:
+  hosts: [ "http://elasticsearch:9200" ]
+  index: "cowrie-%{+yyyy.MM.dd}"
+EOF
+}
+
+dc() { (cd "$LAB" && STACK_VERSION="$STACK_VERSION" docker compose --profile elastic "$@"); }
+
+wait_ssh() {
+  local i
+  for i in $(seq 60); do
+    if python3 - <<'PY' 2>/dev/null
+import socket, sys
+s = socket.create_connection(("127.0.0.1", 2222), 2); s.settimeout(3)
+sys.exit(0 if s.recv(4) == b"SSH-" else 1)
+PY
+    then echo "  OK  Cowrie         127.0.0.1:2222 (SSH) / 2223 (Telnet)"; return 0; fi
+    sleep 1
+  done
+  dc logs --tail 30 cowrie >&2; die "Cowrieが応答しません。上のログを確認してください。"
+}
+
+wait_http() {   # 名前 URL 秒
+  local i
+  for i in $(seq "$(( $3 / 3 ))"); do
+    if api -f -o /dev/null "$2" 2>/dev/null; then echo "  OK  $1"; return 0; fi
+    sleep 3
+  done
+  dc ps >&2; die "$1 が起動しません。メモリ不足が多い原因です。確認: bash setup-relay.sh logs $1"
+}
+
+repair_index() {   # 旧版で @timestamp が文字列になった索引を作り直す(元のログはcowrie-varに残っている)
+  local bad i
+  bad=$(api -f "$ES/cowrie-*/_mapping/field/@timestamp" | python3 -c '
+import json, sys
+for name, v in json.load(sys.stdin).items():
+    t = v.get("mappings", {}).get("@timestamp", {}).get("mapping", {}).get("@timestamp", {}).get("type")
+    if name.startswith("cowrie-") and t and t != "date": print(name)') || die "索引の確認に失敗しました。"
+  [ -n "$bad" ] || return 0
+  echo "時刻の型が誤った索引を作り直します: $(echo $bad)"
+  dc rm -s -f filebeat >/dev/null 2>&1
+  for i in $bad; do api -f -o /dev/null -X DELETE "$ES/$i" || die "$i を削除できませんでした。"; done
+  docker volume rm cowrie-relay_filebeat-data >/dev/null 2>&1 || true      # 読み取り位置を戻し、全ログを送り直す
+}
+
+setup_elastic() {
+  local mem; mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 9999)
+  [ "$mem" -ge 3500 ] || echo "注意: 空きメモリが ${mem}MB です。4GB以上を推奨します。足りなければ lite で起動してください。"
+  dc up -d elasticsearch kibana
+  echo "Elasticの起動を待っています(数分かかることがあります)..."
+  wait_http elasticsearch "$ES/_cluster/health" 240
+  api -f -o /dev/null -X PUT "$ES/_index_template/cowrie" -H 'Content-Type: application/json' -d '{
+    "index_patterns":["cowrie-*"],"priority":500,
+    "template":{"settings":{"number_of_replicas":0,"index.mapping.ignore_malformed":true},
+      "mappings":{"date_detection":false,"properties":{"@timestamp":{"type":"date"}},"dynamic_templates":[
+        {"strings":{"match_mapping_type":"string","mapping":{"type":"keyword","ignore_above":8000}}}]}}}' \
+    || die "Elasticsearchの設定に失敗しました。"
+  repair_index
+  dc up -d filebeat
+  wait_http kibana "$KB/api/status" 300
+  api -f -o /dev/null -X POST "$KB/api/data_views/data_view" -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
+    -d '{"override":true,"data_view":{"id":"cowrie","title":"cowrie-*","name":"Cowrie","timeFieldName":"@timestamp"}}' \
+    || die "Kibanaのデータビュー作成に失敗しました。"
+  echo "  OK  Kibanaのデータビュー「Cowrie」"
+}
+
+kibana_url() {   # KQL 列 -> Discoverを直接開くURL
+  python3 - "$KB" "$1" "$2" <<'PY'
+import sys, urllib.parse as u
+kb, q, cols = sys.argv[1:]
+a = "(columns:!(%s),dataSource:(dataViewId:cowrie,type:dataView),index:cowrie,query:(language:kuery,query:'%s'),sort:!(!('@timestamp',desc)))" % (cols, q)
+enc = lambda x: u.quote(x, safe="")      # 記号を全部変換し、端末でURLが途中で切れないようにする
+print(f"{kb}/app/discover#/?_g=" + enc("(time:(from:now-7d,to:now))") + "&_a=" + enc(a))
+PY
+}
+
+# ---------- 2. 端末で見る(Kibanaなしでも使える) ----------
+show() {
+  local tmp; tmp=$(mktemp -d); trap 'rm -r -- "$tmp"' RETURN
+  dc cp cowrie:/cowrie/cowrie-git/var/log/cowrie "$tmp/log" >/dev/null 2>&1 || die "ログを取り出せません。先に起動してください。"
+  python3 - "$1" "$tmp/log" <<'PY'
+import collections, glob, json, os, sys
+mode, d = sys.argv[1:]
+ev = []
+for p in glob.glob(os.path.join(d, "cowrie.json*")):
+    for line in open(p, errors="replace"):
+        try: ev.append(json.loads(line))
+        except ValueError: pass
+ev.sort(key=lambda e: e.get("timestamp", ""))
+clean = lambda s: "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(s))   # 制御文字で端末を乱されないように
+if mode == "commands":
+    rows = [e for e in ev if e["eventid"].startswith("cowrie.command.input")]
+    print(f"{'時刻(UTC)':<21}{'接続元':<17}{'セッション':<14}コマンド")
+    for e in rows: print(f"{e['timestamp'][:19]:<23}{e['src_ip']:<19}{e['session']:<17}{clean(e.get('input',''))}")
+    print(f"\n合計 {len(rows)} 件 / 多い順")
+    for c, n in collections.Counter(clean(e.get("input", "")) for e in rows).most_common(10): print(f"{n:>5}  {c}")
+else:
+    rows = [e for e in ev if e["eventid"] in ("cowrie.login.success", "cowrie.login.failed")]
+    print(f"{'時刻(UTC)':<21}{'接続元':<17}{'結果':<6}ユーザー / パスワード")
+    for e in rows: print(f"{e['timestamp'][:19]:<23}{e['src_ip']:<19}{'成功' if e['eventid'].endswith('success') else '失敗':<5}{clean(e.get('username',''))} / {clean(e.get('password',''))}")
+    print(f"\n合計 {len(rows)} 件")
+PY
+}
+
+have_lab() { [ -f "$LAB/docker-compose.yml" ] || die "先に bash setup-relay.sh を実行してください。"; }
+
+start_base() {
+  make_files
+  echo "最新のCowrieを取得しています..."
+  dc pull cowrie
+  dc up -d --build backend cowrie
+  wait_ssh
+}
+
+# ---------- 3. 実行 ----------
+case "${1:-up}" in
+  up)
+    start_base; setup_elastic
+    echo; echo "起動完了"
+    echo "  攻撃役で入る : ssh -p 2222 root@127.0.0.1   (適当なパスワード。root と 123456 は拒否)"
+    echo "  コマンド一覧 : $(kibana_url 'cowrie.eventid:cowrie.command.input' 'cowrie.src_ip,cowrie.session,cowrie.input')"
+    echo "  ログイン一覧 : $(kibana_url 'cowrie.eventid:cowrie.login.*' 'cowrie.src_ip,cowrie.eventid,cowrie.username,cowrie.password')"
+    echo "  端末で見る   : bash setup-relay.sh commands / logins" ;;
+  lite)     start_base; echo "起動完了(Elasticなし)。記録は bash setup-relay.sh commands / logins で見られます。" ;;
+  commands|logins) have_lab; show "$1" ;;
+  status)   have_lab; dc ps ;;
+  logs)     have_lab; dc logs --tail 100 "${2:-cowrie}" ;;
+  down)     have_lab; dc down; echo "停止しました(記録は残っています)。" ;;
+  clean)    have_lab; read -r -p "記録もすべて削除します。元に戻せません。続けますか? [y/N] " a
+            if [ "$a" = y ]; then dc down -v; else echo "中止しました。"; fi ;;
+  *) echo "使い方: bash setup-relay.sh [up|lite|commands|logins|status|logs|down|clean]" >&2; exit 2 ;;
+esac
+
+
+
+
+
+
+
+

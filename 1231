@@ -149,6 +149,8 @@ setup.sh
 
 
 
+
+
 #!/usr/bin/env bash
 #
 # Cowrie 3構成ラボ セットアップ
@@ -793,6 +795,187 @@ else
 fi
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## 検証方法
+
+3構成に加え、比較対象としてCowrieを使わない本物のOpenSSH / telnetd（以下「比較用」）を用意し、同じコマンドを実行して差を見る。
+
+### 0. 準備
+
+`cowrie-lab`のあるフォルダで、同じターミナルのまま続けて実行する。Dockerに管理者権限が必要な環境では、`docker`の前に`sudo`を付ける。
+
+```bash
+sudo apt install -y nmap sshpass xxd jq
+
+# 比較用サーバ（SSH 22022 / Telnet 22023）
+docker run -d --name baseline --hostname ubuntu \
+  -p 127.0.0.1:22022:22 -p 127.0.0.1:22023:23 cowrie-lab/backend
+
+H=127.0.0.1
+BP=$(sudo grep '^BACKEND_PASSWORD=' cowrie-lab/.env | cut -d= -f2)
+OPT=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PubkeyAuthentication=no)
+
+# run ポート コマンド … 1台で実行 / each コマンド … 4台すべてで実行
+run() { local port=$1 pw=test1234; shift; [ "$port" = 22022 ] && pw=$BP
+        sshpass -p "$pw" ssh "${OPT[@]}" -p "$port" root@$H "$@"; }
+each() { for p in 222 2222 22222 22022; do echo "--- $p"; run $p "$1" 2>&1; done; }
+```
+
+### 1. 接続時（認証前）
+
+**1-1. SSHバナー**：名乗っているOSとバージョンを記録する。
+
+```bash
+for p in 222 2222 22222 22022; do printf '%s  ' $p; sleep 1 | timeout 5 nc $H $p | head -1 | tr -d '\r'; done
+```
+
+根拠: 接続直後に識別文字列を交換する仕様（[RFC 4253 4.2節](https://datatracker.ietf.org/doc/html/rfc4253#section-4.2)）
+
+**1-2. 暗号方式の一覧**：バナーのバージョンと、提示する方式が合うかを見る。
+
+```bash
+nmap -Pn -p 222,2222,22222,22022 --script +ssh2-enum-algos $H
+```
+
+根拠: 方式の一覧は暗号化前に送られる（[RFC 4253 7.1節](https://datatracker.ietf.org/doc/html/rfc4253#section-7.1)）。`mlkem768x25519-sha256`はOpenSSH 9.9で追加された方式で、9.2を名乗るサーバが出すのは不整合（[OpenSSH公式](https://www.openssh.org/pq.html)）
+
+**1-3. hasshServer**：方式の一覧をハッシュ値にし、同じ実装かを比べる。
+
+```bash
+hassh() { ssh -vv -p $1 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@$H true 2>&1 |
+  awk '/peer server KEXINIT/{f=1} f&&/KEX algorithms:/{k=$NF} f&&/ciphers stoc:/{c=$NF} f&&/MACs stoc:/{m=$NF} f&&/compression stoc:/{printf "%s;%s;%s;%s",k,c,m,$NF; exit}' | md5sum; }
+for p in 222 2222 22222 22022; do printf '%s  ' $p; hassh $p; done
+```
+
+根拠: OpenSSHを名乗るハニーポットの検知が用途に挙げられている（[HASSH](https://github.com/salesforce/hassh)）
+
+**1-4. 変則的な入力への応答**：通常と異なる識別文字列を送り、応答の差を見る。
+
+```bash
+for v in SSH-2.2-test HELLO; do for p in 222 2222 22222 22022; do
+  printf '%s %s: ' $v $p; (printf "$v\r\n"; sleep 1) | timeout 5 nc $H $p | strings | sed -n 2p | cut -c1-60
+done; done
+```
+
+根拠: プロトコル実装の細かな差からハニーポットを識別できるとした研究（[Vetterl & Clayton, WOOT 2018](https://www.usenix.org/conference/woot18/presentation/vetterl)）
+
+**1-5. Telnetの初期応答**：最初に届くバイト列を比べる。
+
+```bash
+for p in 223 2223 22223 22023; do echo "--- $p"; sleep 3 | timeout 5 nc $H $p | xxd | head -3; done
+```
+
+根拠: 1-4と同じ考え方をTelnetに適用
+
+### 2. 認証時
+
+**2-1. でたらめなIDとパスワード**：存在しないはずの組み合わせが通るかを見る。
+
+```bash
+for p in 222 2222 22222 22022; do for i in 1 2 3; do u=user$RANDOM; w=pw$RANDOM
+  sshpass -p $w ssh "${OPT[@]}" -p $p $u@$H true 2>/dev/null && echo "$p $u/$w 成功" || echo "$p $u/$w 失敗"
+done; done
+```
+
+**2-2. 既定の拒否ルール**：`root`で、特定のパスワードだけ拒否されるかを見る。
+
+```bash
+for p in 222 2222 22222; do for w in root 123456 test1234; do
+  sshpass -p $w ssh "${OPT[@]}" -p $p root@$H true 2>/dev/null && echo "$p root/$w 成功" || echo "$p root/$w 失敗"
+done; done
+```
+
+根拠（2-1、2-2）: Cowrieの既定の認証ルール（[userdb.example](https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/userdb.example)）
+
+### 3. ログイン後
+
+**3-1. OS情報の整合性**：複数の方法でOS情報を取り、矛盾がないかを見る。
+
+```bash
+each 'hostname; uname -r; dmesg | grep "Linux version" | cut -c1-90; grep PRETTY /etc/os-release'
+```
+
+根拠: 既定のホスト名は`svr04`（[既定設定](https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/etc/cowrie.cfg.dist)）、`dmesg`は固定の文章（[dmesgの中身](https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/data/txtcmds/bin/dmesg)）
+
+**3-2. 実際に処理されるか**：計算結果や、コピーした実行ファイルの動作を見る。
+
+```bash
+each 'python3 -c "print(6*7)"; cp /bin/ls /tmp/t1; chmod +x /tmp/t1; /tmp/t1 -d /etc; ip -br a | wc -l; curl -m 3 --version | head -1'
+```
+
+根拠: シェル構成はコマンドをPythonで再現している（[偽pythonのソース](https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/python.py)）
+
+**3-3. ファイルの保持**：作成したファイルが、再接続後も残るかを見る。
+
+```bash
+each 'echo mark > /root/persist.txt; cat /root/persist.txt'
+each 'cat /root/persist.txt'
+```
+
+根拠: プールは同じIPに同じVMを割り当てる（[公式文書](https://docs.cowrie.org/en/latest/BACKEND_POOL.html)）。シェルは実測で確認する
+
+**3-4. 構築方法に由来する痕跡**：コンテナやVMの特徴を、Cowrie由来の特徴と分けて記録する。
+
+```bash
+each 'ls -a /.dockerenv; cat /proc/1/comm; cat /sys/class/dmi/id/sys_vendor'
+```
+
+根拠: 比較用でも同じ結果になる項目は、Cowrie由来とはいえない
+
+**3-5. 応答時間**：接続から切断までを5回測る。
+
+```bash
+for p in 222 2222 22222 22022; do printf '%s ' $p; for i in 1 2 3 4 5; do
+  s=$(date +%s%N); run $p true; e=$(date +%s%N); printf '%sms ' $(( (e-s)/1000000 ))
+done; echo; done
+```
+
+根拠: 中継やVMによる遅れを見る参考値。ホストの性能に左右されるため、単独では判定に使わない
+
+### 4. 記録の確認と後片付け
+
+```bash
+cd cowrie-lab
+for s in shell proxy pool; do echo "--- $s"
+  docker compose exec -T $s cat var/log/cowrie/cowrie.json | jq -r .eventid | sort | uniq -c | sort -rn
+done
+cd ..
+docker rm -f baseline
+```
+
+### 判定の考え方
+
+| 比較用との関係 | 扱い |
+|---|---|
+| 3構成すべてに共通し、比較用にない | Cowrieの受付部分に由来する可能性が高い |
+| ①だけにある | 偽シェルに由来する可能性が高い |
+| 比較用にもある | 構築方法や通常の動作に由来し、判定には使わない |
+
+1項目だけでは断定せず、複数の項目を組み合わせて判断する。
 
 
 

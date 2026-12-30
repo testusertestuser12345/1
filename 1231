@@ -1,0 +1,141 @@
+Caddy 
+既製のツールはありません
+
+
+sudo nmap -A -p 2116 localhost
+# HTTPヘッダーを見る(Server, Viaなど)
+nmap -p 443 --script http-headers example.com
+# サーバーソフトの推定
+nmap -p 443 --script http-server-header example.com
+
+
+whatweb -v https://127.0.0.1:8443
+whatweb -a 3 -v https://127.0.0.1:8443
+
+nikto -h example.com -p 443 -ssl
+
+
+バージョンは取得できず
+
+
+
+
+## Cowrieとは
+
+SSHとTelnetのハニーポット（攻撃者をおびき寄せて観察する、おとりサーバ）。総当たり攻撃と、侵入後のシェル操作を記録する。
+弱いパスワードのサーバに見せかけて攻撃者を中に入れ、「どんなパスワードを試すか」「侵入後に何をするか」「何を送り込むか」を調べるために使う。先行するハニーポット「Kippo」をもとに開発された。
+対話の深さは選べる。Pythonの偽シェルで応答する「中対話型」と、本物の環境へ中継する「高対話型」がある。
+
+| 項目 | 内容 |
+|---|---|
+| 最新バージョン | 3.1.14（2026-12-25公開、2026-12-30時点） |
+| 開発・管理 | Michel Oosterhof氏 |
+| ライセンス | BSD-3-Clause |
+| 動作環境 | Python 3.11以上 |
+| 導入方法 | pip / Docker / git |
+
+根拠: [公式README](https://github.com/cowrie/cowrie/blob/v3.1.14/README.rst) / [PyPI](https://pypi.org/project/cowrie/)
+
+
+## 機能の概要
+
+- **ログイン試行の記録**：総当たり攻撃を記録する
+- **操作の記録と再生**：画面の動きを`playlog`で再生できる
+- **ファイルの保存**：`wget`、`curl`、SFTP、SCPのファイルを保管する
+- **転送の記録**：SSHを踏み台にした接続の試みを残す
+- **ログ出力**：JSON形式で、分析ツールと連携しやすい
+
+根拠: [公式README「Features」](https://github.com/cowrie/cowrie/blob/v3.1.14/README.rst#features)
+
+
+## Shell / Proxy / Poolの機能
+
+### Shell（既定）
+
+- 偽のファイルシステムを持ち、ファイルの追加や削除ができる
+- `/etc/passwd`などに偽の中身を用意できる
+- コマンドはPythonによる再現で、本物のOSやbashは動かない
+
+根拠: [公式README「Features」](https://github.com/cowrie/cowrie/blob/v3.1.14/README.rst#features) 
+　　　[偽pythonのソース](https://github.com/cowrie/cowrie/blob/v3.1.14/src/cowrie/commands/python.py)
+
+
+### Proxy
+
+- SSHとTelnetを別のサーバへ中継し、監視する
+- 攻撃者は裏側の実環境で任意のコマンドを使える
+- 攻撃者用のIDと、裏側へ入るIDは別に管理する
+
+根拠: [公式文書「Using the Proxy」](https://docs.cowrie.org/en/latest/PROXY.html)
+
+
+### Pool（Proxyの裏側として使う）
+
+- VMを常に複数動かし、攻撃者ごとに割り当てる。同じIPには同じVMを使う
+- VMを定期的に終了し、新しいものに入れ替える
+- 外向き通信はpingとDNSだけ許可し、ほかは遮断する（既定）
+- 元のVMイメージは利用者が用意する
+
+根拠: [公式文書「Backend Pool」](https://docs.cowrie.org/en/latest/BACKEND_POOL.html)
+
+
+※ほかに、生成AIが応答するLLMモード（実験的）
+
+
+
+
+## Cowrieの3つの構成
+
+| 構成 | 表側 | 裏側 | 根拠 |
+|---|---|---|---|
+| ① シェル | Cowrie | なし（Python製の偽シェル） | [README][1] / [偽python][2] |
+| ② プロキシ | Cowrie | 自分で用意した本物のサーバ | [公式文書][3] / [ソース][4] |
+| ③ プール | Cowrie | Cowrieが管理するVM | [公式文書][5] / [ソース][6] |
+
+[1]: https://github.com/cowrie/cowrie/blob/aa9851bee26c3fbcbcc3c791076dd7facf102102/README.rst#L14-L15
+[2]: https://github.com/cowrie/cowrie/blob/aa9851bee26c3fbcbcc3c791076dd7facf102102/src/cowrie/commands/python.py
+[3]: https://docs.cowrie.org/en/latest/PROXY.html
+[4]: https://github.com/cowrie/cowrie/blob/aa9851bee26c3fbcbcc3c791076dd7facf102102/src/cowrie/ssh_proxy/client_transport.py#L96-L97
+[5]: https://docs.cowrie.org/en/latest/BACKEND_POOL.html
+[6]: https://github.com/cowrie/cowrie/blob/aa9851bee26c3fbcbcc3c791076dd7facf102102/src/backend_pool/pool_service.py#L444-L450
+
+
+## 検証の目的
+
+接続先がハニーポット（Cowrie）かどうかの判定に資する情報を取得する。
+Cowrieは構成によって裏側の仕組みが異なり、判定の手がかりも変わると考えられる。そこで3つの構成を構築し、次の情報を取得する。
+
+| 観点 | 取得する情報 |
+|---|---|
+| 接続時（認証前） | SSHバナー、鍵交換・暗号方式の一覧、Telnetの応答 |
+| 認証時 | 認証の成否の傾向 |
+| ログイン後 | コマンドの応答、OS情報の整合性、ファイルの保持、応答時間 |
+
+
+## 検証環境
+
+### 共通事項
+
+| 項目 | 内容 |
+|---|---|
+| ホスト | Kali Linux（VMware上の仮想マシン） |
+| Cowrie | 3.1.14 |
+| フロント（SSH / Telnet） | 3構成ともCowrieが担当 |
+
+### 構成
+
+| | ① シェル | ② プロキシ | ③ プール |
+|---|---|---|---|
+| SSH / Telnet | 222 / 223 | 2222 / 2223 | 22222 / 22223 |
+| 裏側 | なし（Cowrieが応答を再現） | Ubuntu 24.04コンテナ | Ubuntu 24.04 VM（QEMU） |
+| 裏側の用意 | 不要 | 検証者が用意 | 元イメージは検証者、VMの起動と破棄はCowrie |
+| SSHバナー | Debian（既定値） | Ubuntu（変更） | Ubuntu（変更） |
+
+
+### 前提と限界
+
+- 結果は上記のバージョンと設定でのものであり、Cowrie全般に当てはまるとは限らない
+- 3構成はOSと裏側の方式が異なるため、差のすべてがCowrieに由来するとは限らない
+- ②③の結果は、裏側に用意した環境に左右される
+- 応答時間は、ホストの性能やKVMの有無に左右される
+- 1つの特徴だけではハニーポットと断定できないため、複数の情報を組み合わせて判断する

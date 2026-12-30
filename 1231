@@ -139,3 +139,660 @@ Cowrieは構成によって裏側の仕組みが異なり、判定の手がか�
 - ②③の結果は、裏側に用意した環境に左右される
 - 応答時間は、ホストの性能やKVMの有無に左右される
 - 1つの特徴だけではハニーポットと断定できないため、複数の情報を組み合わせて判断する
+
+
+
+
+
+setup.sh
+
+
+
+
+#!/usr/bin/env bash
+#
+# Cowrie 3構成ラボ セットアップ
+#   ① シェル      SSH 222    Telnet 223
+#   ② プロキシ    SSH 2222   Telnet 2223
+#   ③ プール      SSH 22222  Telnet 22223
+#
+# 使い方:
+#   bash setup.sh                    ファイル一式を作り、ビルドして起動
+#   bash setup.sh --install-docker   Dockerがなければaptで入れてから起動 (Ubuntu 24.04以降)
+#   bash setup.sh --lan              他のPCや自分のIPアドレスからも接続できるようにして起動
+#   bash setup.sh --files-only       ファイルを作るだけ
+#   bash setup.sh --down             停止 (ログは残す)
+#   bash setup.sh --reset            停止してログとVMも削除
+#
+# 作成先は ./cowrie-lab 。変更例: LAB_DIR=/opt/cowrie-lab bash setup.sh
+# .env や config/ を編集したら、もう一度実行すると反映される (編集内容は上書きしない)。
+# 再実行するとコンテナとVMは作り直しになる (ログは残る)。
+
+set -euo pipefail
+
+LAB_DIR=${LAB_DIR:-$PWD/cowrie-lab}
+ACTION=up
+INSTALL_DOCKER=0
+LAN=0
+for arg in "$@"; do
+  case $arg in
+    --install-docker) INSTALL_DOCKER=1 ;;
+    --lan) LAN=1 ;;
+    --files-only) ACTION=files ;;
+    --down) ACTION=down ;;
+    --reset) ACTION=reset ;;
+    -h|--help) sed -n '3,18p' "$0"; exit 0 ;;
+    *) echo "不明なオプション: $arg (--help で使い方を表示)" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf '\nエラー: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 事前確認
+
+SUDO=
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+dk() { $SUDO docker "$@"; }
+
+check_docker() {
+  if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
+    [ "$INSTALL_DOCKER" = 1 ] || die "Docker または Docker Compose v2 がありません。
+  Ubuntu 24.04以降なら: bash setup.sh --install-docker
+  それ以外は公式手順で: https://docs.docker.com/engine/install/"
+    command -v apt-get >/dev/null || die "--install-docker は apt のある環境専用です。"
+    say "Dockerをインストール"
+    as_root apt-get update
+    if dpkg -s docker-ce >/dev/null 2>&1; then
+      # Docker公式版が入っているときは、足りないプラグインだけ追加
+      as_root apt-get install -y docker-compose-plugin docker-buildx-plugin
+    else
+      as_root apt-get install -y docker.io docker-compose-v2 docker-buildx
+    fi
+    as_root systemctl enable --now docker 2>/dev/null || true
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null && sudo docker info >/dev/null 2>&1; then
+      SUDO=sudo
+    else
+      die "Dockerに接続できません。Dockerが起動しているか確認してください。"
+    fi
+  fi
+  local v; v=$(dk version -f '{{.Server.Version}}'); v=${v%%.*}
+  [ "$v" -ge 28 ] 2>/dev/null || die "Docker Engine 28以降が必要です (今: $(dk version -f '{{.Server.Version}}'))。
+  古い版では、②の裏側からDockerホストへの通信を遮断できません。"
+}
+
+check_ports() {
+  # 自分自身がすでに動いているときは調べない
+  [ -z "$(dk compose ps -q 2>/dev/null)" ] || return 0
+  local p busy= dup
+  dup=$(printf '%s\n' "${PORTS[@]}" | sort | uniq -d)
+  [ -z "$dup" ] || die ".env のポートが重複しています: $dup"
+  for p in "${PORTS[@]}"; do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then busy+=" $p"; fi
+  done
+  [ -z "$busy" ] || die "使用中のポートがあります:$busy
+  $LAB_DIR/.env のポート番号を変えて再実行してください。"
+}
+
+load_env() {
+  # shellcheck disable=SC1091
+  . ./.env
+  PORTS=("$SHELL_SSH_PORT" "$SHELL_TELNET_PORT" "$PROXY_SSH_PORT" "$PROXY_TELNET_PORT" "$POOL_SSH_PORT" "$POOL_TELNET_PORT")
+}
+
+# ---------------------------------------------------------------- ファイル生成
+
+# put パス        : 毎回作り直す
+# put_once パス   : すでにあれば残す (利用者が編集するファイル)
+put() { mkdir -p "$(dirname "$1")"; cat > "$1"; }
+put_once() { if [ -e "$1" ]; then cat >/dev/null; echo "    残す: $1"; else put "$1"; fi; }
+
+write_files() {
+say "ファイルを作成: $LAB_DIR"
+
+put_once .env <<'COWRIE_EOF'
+# 公開先アドレス。まずは自分のPCからだけ。外部に公開するときは 0.0.0.0 に変更
+BIND_ADDR=127.0.0.1
+
+# ① シェル
+SHELL_SSH_PORT=222
+SHELL_TELNET_PORT=223
+# ② プロキシ
+PROXY_SSH_PORT=2222
+PROXY_TELNET_PORT=2223
+# ③ プール
+POOL_SSH_PORT=22222
+POOL_TELNET_PORT=22223
+
+# プールで常時起動しておくVMの台数と、1台あたりのメモリ(MB)
+POOL_MAX_VMS=2
+POOL_GUEST_MEMORY=512
+
+# auto = KVMが使えればKVM、なければQEMUのソフトウェア実行 / kvm / qemu
+POOL_HYPERVISOR=auto
+
+# Cowrieが裏側(②の実サーバ、③のVM)へログインするためのrootパスワード。
+# 攻撃者が入力するものとは別。変更したら setup.sh を再実行
+BACKEND_PASSWORD=@RANDOM@
+
+COWRIE_VERSION=3.1.14
+COWRIE_EOF
+
+put compose.yml <<'COWRIE_EOF'
+name: cowrie-lab
+
+x-hardening: &hardening
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+x-cowrie-build: &cowrie-build
+  context: ./images/cowrie
+  args:
+    COWRIE_VERSION: ${COWRIE_VERSION}
+
+services:
+  # ① シェル: Pythonで作った偽シェル
+  shell:
+    <<: *hardening
+    build: *cowrie-build
+    image: cowrie-lab/cowrie
+    ports:
+      - "${BIND_ADDR}:${SHELL_SSH_PORT}:2222"
+      - "${BIND_ADDR}:${SHELL_TELNET_PORT}:2223"
+    volumes:
+      - ./config/shell.cfg:/cowrie/etc/cowrie.cfg:ro
+      - shell-var:/cowrie/var
+    networks: [shell-net]
+    mem_limit: 512m
+    pids_limit: 200
+
+  # ② プロキシ: 表はCowrie、裏は本物のsshd/telnetd
+  proxy:
+    <<: *hardening
+    build: *cowrie-build
+    image: cowrie-lab/cowrie
+    depends_on:
+      proxy-backend: { condition: service_healthy }
+    environment:
+      COWRIE_PROXY_BACKEND_PASS: ${BACKEND_PASSWORD}
+    ports:
+      - "${BIND_ADDR}:${PROXY_SSH_PORT}:2222"
+      - "${BIND_ADDR}:${PROXY_TELNET_PORT}:2223"
+    volumes:
+      - ./config/proxy.cfg:/cowrie/etc/cowrie.cfg:ro
+      - proxy-var:/cowrie/var
+    networks: [proxy-net, backend-net]
+    mem_limit: 512m
+    pids_limit: 200
+
+  # ②の裏側。ポートは公開せず、インターネットにも出られない
+  proxy-backend:
+    <<: *hardening
+    build:
+      context: ./images/backend
+      args:
+        BACKEND_PASSWORD: ${BACKEND_PASSWORD}
+    image: cowrie-lab/backend
+    hostname: ubuntu
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SYS_CHROOT, AUDIT_WRITE, NET_BIND_SERVICE]
+    networks: [backend-net]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 200
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/22 && </dev/tcp/127.0.0.1/23'"]
+      interval: 5s
+      retries: 12
+
+  # ③ プール: 表はCowrie、裏はCowrieが起動・破棄するQEMU VM
+  pool:
+    restart: unless-stopped
+    build:
+      context: ./images/pool
+      args:
+        COWRIE_VERSION: ${COWRIE_VERSION}
+        BACKEND_PASSWORD: ${BACKEND_PASSWORD}
+    image: cowrie-lab/pool
+    init: true # 終了したQEMUプロセスを回収する。ないとlibvirtが固まる
+    # libvirtがブリッジ・tap・フィルタを作るために必要
+    cap_add: [NET_ADMIN, NET_RAW, SYS_ADMIN]
+    security_opt: ["apparmor:unconfined", "seccomp:unconfined"]
+    device_cgroup_rules:
+      - "c 10:200 rwm" # /dev/net/tun
+      - "c 10:232 rwm" # /dev/kvm
+    environment:
+      COWRIE_PROXY_BACKEND_PASS: ${BACKEND_PASSWORD}
+      COWRIE_PROXY_POOL_MAX_VMS: ${POOL_MAX_VMS}
+      COWRIE_BACKEND_POOL_GUEST_MEMORY: ${POOL_GUEST_MEMORY}
+      POOL_HYPERVISOR: ${POOL_HYPERVISOR}
+    ports:
+      - "${BIND_ADDR}:${POOL_SSH_PORT}:2222"
+      - "${BIND_ADDR}:${POOL_TELNET_PORT}:2223"
+    volumes:
+      - ./config/pool.cfg:/cowrie/etc/cowrie.cfg:ro
+      - pool-var:/cowrie/var
+    networks: [pool-net]
+    # VMが1台でもSSHに応答したら healthy（初回は1分前後かかる）
+    healthcheck:
+      test: ["CMD", "bash", "/healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+networks:
+  shell-net:
+  proxy-net:
+  pool-net:
+  backend-net:
+    internal: true
+    driver: bridge
+    driver_opts:
+      # Dockerホスト自身への接続も遮断する（Docker Engine 27.1以降）
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+  shell-var:
+  proxy-var:
+  pool-var:
+COWRIE_EOF
+
+put_once config/shell.cfg <<'COWRIE_EOF'
+[honeypot]
+backend = shell
+
+[ssh]
+enabled = true
+listen_endpoints = tcp:2222:interface=0.0.0.0
+
+[telnet]
+enabled = true
+listen_endpoints = tcp:2223:interface=0.0.0.0
+COWRIE_EOF
+
+put_once config/proxy.cfg <<'COWRIE_EOF'
+[honeypot]
+backend = proxy
+
+[ssh]
+enabled = true
+listen_endpoints = tcp:2222:interface=0.0.0.0
+
+[telnet]
+enabled = true
+listen_endpoints = tcp:2223:interface=0.0.0.0
+
+[proxy]
+backend = simple
+backend_ssh_host = proxy-backend
+backend_ssh_port = 22
+backend_telnet_host = proxy-backend
+backend_telnet_port = 23
+# backend_pass は .env の BACKEND_PASSWORD から渡される
+backend_user = root
+COWRIE_EOF
+
+put_once config/pool.cfg <<'COWRIE_EOF'
+[honeypot]
+backend = proxy
+
+[ssh]
+enabled = true
+listen_endpoints = tcp:2222:interface=0.0.0.0
+
+[telnet]
+enabled = true
+listen_endpoints = tcp:2223:interface=0.0.0.0
+
+[proxy]
+backend = pool
+pool = local
+# 使用済みVMを同じIPのために残す秒数
+pool_vm_unused_timeout = 600
+# 空きVMがないとき、他の攻撃者とVMを共有するか
+pool_share_guests = true
+# backend_pass は .env の BACKEND_PASSWORD から渡される
+backend_user = root
+
+[backend_pool]
+pool_only = false
+recycle_period = 3600
+save_snapshots = false
+snapshot_path = var/lib/cowrie/snapshots
+config_files_path = /opt/pool_configs
+guest_config = guest.xml
+guest_tag = ubuntu2404
+guest_ssh_port = 22
+guest_telnet_port = 23
+guest_image_path = /opt/guest/guest.qcow2
+guest_kernel_image = /opt/guest/vmlinuz
+guest_qemu_machine = q35
+use_nat = false
+COWRIE_EOF
+
+put images/cowrie/Dockerfile <<'COWRIE_EOF'
+FROM ubuntu:24.04
+ARG COWRIE_VERSION
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-venv ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/cowrie-env \
+ && /opt/cowrie-env/bin/pip install --no-cache-dir "cowrie==${COWRIE_VERSION}"
+RUN useradd -r -u 999 -d /cowrie -m cowrie \
+ && cd /cowrie && mkdir -p etc var/log/cowrie var/lib/cowrie/tty var/lib/cowrie/downloads var/run \
+ && chown -R cowrie:cowrie /cowrie \
+ && /opt/cowrie-env/bin/twistd --help >/dev/null
+ENV PATH=/opt/cowrie-env/bin:$PATH PYTHONUNBUFFERED=1
+WORKDIR /cowrie
+USER cowrie
+CMD ["twistd", "-n", "--umask=0022", "--pidfile=", "cowrie"]
+COWRIE_EOF
+
+put images/backend/Dockerfile <<'COWRIE_EOF'
+FROM ubuntu:24.04
+ARG BACKEND_PASSWORD
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server openbsd-inetd inetutils-telnetd \
+      iproute2 iputils-ping procps net-tools curl wget vim-tiny python3 perl less file \
+ && rm -rf /var/lib/apt/lists/* /etc/update-motd.d/60-unminimize
+RUN echo "root:${BACKEND_PASSWORD}" | chpasswd \
+ && printf 'PermitRootLogin yes\nPasswordAuthentication yes\nUseDNS no\n' > /etc/ssh/sshd_config.d/00-backend.conf \
+ && printf 'telnet stream tcp nowait root /usr/sbin/telnetd telnetd\n' > /etc/inetd.conf \
+ && mkdir -p /run/sshd
+CMD ["/bin/sh", "-c", "/usr/sbin/sshd && exec /usr/sbin/inetd -i"]
+COWRIE_EOF
+
+put images/pool/Dockerfile <<'COWRIE_EOF'
+# ---- 1. VMの中身になるUbuntuを作る ----
+FROM ubuntu:24.04 AS guest
+ARG BACKEND_PASSWORD
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      systemd systemd-sysv systemd-resolved udev dbus linux-image-virtual \
+      openssh-server openbsd-inetd inetutils-telnetd \
+      iproute2 iputils-ping procps net-tools curl wget vim-tiny python3 perl less file kmod \
+ && rm -rf /var/lib/apt/lists/* /etc/update-motd.d/60-unminimize
+RUN echo "root:${BACKEND_PASSWORD}" | chpasswd \
+ && printf 'PermitRootLogin yes\nPasswordAuthentication yes\nUseDNS no\n' > /etc/ssh/sshd_config.d/00-backend.conf \
+ && printf 'telnet stream tcp nowait root /usr/sbin/telnetd telnetd\n' > /etc/inetd.conf \
+ && printf '[Match]\nName=en* eth*\n[Network]\nDHCP=ipv4\n[DHCPv4]\nUseHostname=no\n' > /etc/systemd/network/10-dhcp.network \
+ && printf '/dev/vda / ext4 defaults 0 1\n' > /etc/fstab \
+ && systemctl disable ssh.socket \
+ && systemctl enable ssh.service openbsd-inetd.service systemd-networkd.service systemd-resolved.service \
+ && systemctl mask systemd-networkd-wait-online.service \
+ && cp -L /boot/vmlinuz-* /vmlinuz-guest
+
+# ---- 2. それをqcow2ディスクに変換する ----
+FROM ubuntu:24.04 AS disk
+RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs qemu-utils \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=guest / /rootfs
+RUN mkdir -p /out && mv /rootfs/vmlinuz-guest /out/vmlinuz \
+ && rm -f /rootfs/.dockerenv \
+ && echo ubuntu > /rootfs/etc/hostname \
+ && printf '127.0.0.1 localhost\n127.0.1.1 ubuntu\n' > /rootfs/etc/hosts \
+ && ln -sf ../run/systemd/resolve/stub-resolv.conf /rootfs/etc/resolv.conf \
+ && mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/run /rootfs/tmp && chmod 1777 /rootfs/tmp \
+ && mke2fs -q -t ext4 -d /rootfs /tmp/disk.raw 8G \
+ && qemu-img convert -c -O qcow2 /tmp/disk.raw /out/guest.qcow2 \
+ && rm -rf /tmp/disk.raw /rootfs
+
+# ---- 3. Cowrie + libvirt + QEMU ----
+FROM ubuntu:24.04
+ARG COWRIE_VERSION
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      python3 python3-venv python3-libvirt ca-certificates tzdata \
+      libvirt-daemon-system libvirt-clients qemu-system-x86 qemu-utils \
+      dnsmasq-base iptables ebtables iproute2 nmap \
+ && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv --system-site-packages /opt/cowrie-env \
+ && /opt/cowrie-env/bin/pip install --no-cache-dir "cowrie==${COWRIE_VERSION}"
+RUN useradd -r -u 999 -d /cowrie -m -G libvirt,kvm cowrie \
+ && cd /cowrie && mkdir -p etc var/log/cowrie var/lib/cowrie/tty var/lib/cowrie/downloads var/lib/cowrie/snapshots var/run \
+ && chown -R cowrie:cowrie /cowrie \
+ && /opt/cowrie-env/bin/twistd --help >/dev/null
+COPY --from=disk --chown=cowrie:cowrie /out /opt/guest
+COPY guest.xml /opt/pool_configs/guest.xml
+COPY qemu.conf /etc/libvirt/qemu.conf
+COPY entrypoint.sh healthcheck.sh /
+ENV PATH=/opt/cowrie-env/bin:$PATH PYTHONUNBUFFERED=1
+WORKDIR /cowrie
+CMD ["bash", "/entrypoint.sh"]
+COWRIE_EOF
+
+put images/pool/entrypoint.sh <<'COWRIE_EOF'
+#!/bin/bash
+set -eu
+mkdir -p /dev/net
+[ -e /dev/net/tun ] || mknod /dev/net/tun c 10 200
+[ -e /dev/kvm ] || mknod /dev/kvm c 10 232
+chmod 666 /dev/net/tun /dev/kvm
+
+# libvirtがIP転送やブリッジの設定を書き込めるようにする
+mount -o remount,rw /proc/sys
+
+mode=${POOL_HYPERVISOR:-auto}
+if [ "$mode" = auto ]; then
+  if (exec 3<>/dev/kvm) 2>/dev/null; then mode=kvm; else mode=qemu; fi
+fi
+echo "[pool] hypervisor: $mode"
+export COWRIE_BACKEND_POOL_GUEST_HYPERVISOR=$mode
+
+# 前回の残りを掃除してからlibvirtを起動
+rm -f /run/libvirtd.pid /run/libvirt/libvirtd.pid
+rm -f /cowrie/var/lib/cowrie/snapshots/snapshot-*.qcow2 /run/pool-ready
+libvirtd -d
+for _ in $(seq 30); do virsh -c qemu:///system version >/dev/null 2>&1 && break; sleep 1; done
+virsh -c qemu:///system version
+
+exec setpriv --reuid=cowrie --regid=cowrie --init-groups --no-new-privs \
+  env HOME=/cowrie twistd -n --umask=0022 --pidfile= cowrie \
+  > >(exec sed -u '/ready for connections @/w /run/pool-ready') 2>&1
+COWRIE_EOF
+
+put images/pool/healthcheck.sh <<'COWRIE_EOF'
+#!/bin/bash
+# Cowrieが「接続可」と判定したVMが出るまで待つ (それより前の接続は切断される)
+[ -s /run/pool-ready ] || exit 1
+for ip in $(virsh -c qemu:///system net-dhcp-leases cowrie | grep -oE '192\.168\.150\.[0-9]+'); do
+  timeout 2 bash -c "read -r l </dev/tcp/$ip/22 && [[ \$l == SSH-* ]]" 2>/dev/null && exit 0
+done
+exit 1
+COWRIE_EOF
+
+put images/pool/guest.xml <<'COWRIE_EOF'
+<domain type='{hypervisor}'>
+    <name>{guest_name}</name>
+    <memory unit='MiB'>{memory}</memory>
+    <vcpu placement='static'>1</vcpu>
+    <os>
+        <type arch='x86_64' machine='{qemu_machine}'>hvm</type>
+        <kernel>{kernel_image}</kernel>
+        <cmdline>root=/dev/vda rw quiet</cmdline>
+    </os>
+    <features><acpi/><apic/></features>
+    <on_poweroff>destroy</on_poweroff>
+    <on_reboot>restart</on_reboot>
+    <on_crash>destroy</on_crash>
+    <devices>
+        <emulator>/usr/bin/qemu-system-x86_64</emulator>
+        <disk type='file' device='disk'>
+            <driver name='qemu' type='qcow2'/>
+            <source file='{disk_image}'/>
+            <backingStore type='file'>
+                <format type='qcow2'/>
+                <source file='{base_image}'/>
+                <backingStore/>
+            </backingStore>
+            <target dev='vda' bus='virtio'/>
+        </disk>
+        <interface type='network'>
+            <mac address='{mac_address}'/>
+            <source network='{network_name}'/>
+            <model type='virtio'/>
+            <filterref filter='cowrie-default-filter'/>
+        </interface>
+        <memballoon model='none'/>
+    </devices>
+</domain>
+COWRIE_EOF
+
+put images/pool/qemu.conf <<'COWRIE_EOF'
+# コンテナ内で動かすための設定
+user = "cowrie"
+group = "cowrie"
+security_driver = "none"
+namespaces = []
+cgroup_controllers = []
+remember_owner = 0
+stdio_handler = "file"
+COWRIE_EOF
+
+put README.md <<'COWRIE_EOF'
+# Cowrie 3構成ラボ（シェル / プロキシ / プール）
+
+| | 構成 | SSH | Telnet | 裏側 |
+|---|---|---|---|---|
+| ① | シェル | 222 | 223 | なし（Pythonの偽シェル） |
+| ② | プロキシ | 2222 | 2223 | Ubuntu 24.04コンテナの本物のsshd / telnetd |
+| ③ | プール | 22222 | 22223 | Cowrieが起動・破棄するUbuntu 24.04のQEMU VM |
+
+## 必要なもの
+- x86_64のLinux、Docker Engine 28以降、Docker Compose v2
+- メモリ4GB以上、ディスクの空き約10GB
+- KVMは任意（なくても動くが、③が遅くなる）
+
+## 起動
+
+    bash setup.sh        # setup.sh を置いた場所で実行
+
+## 接続（IDは何でも可。rootのパスワードだけ root、123456、honeypotを含むものは不可）
+
+    ssh -p 222   root@127.0.0.1    # ① シェル
+    ssh -p 2222  root@127.0.0.1    # ② プロキシ
+    ssh -p 22222 root@127.0.0.1    # ③ プール
+    telnet 127.0.0.1 223           # Telnetは 223 / 2223 / 22223
+
+## ログ
+
+    docker compose exec shell tail -f var/log/cowrie/cowrie.json   # proxy, pool も同じ
+    docker compose exec pool virsh list                            # 動いているVM
+
+## リセットと停止
+
+    docker compose up -d --force-recreate proxy-backend   # ②の裏側を初期状態に戻す
+    docker compose down                                   # 停止
+    docker compose down -v                                # ログも含めて削除
+
+③のVMは、最後の切断から10分で自動的に破棄され、新しいVMに入れ替わる。
+
+## 外部に公開する前に
+- 初期設定では自分のPCからしか接続できない。公開するなら `.env` の `BIND_ADDR` を `0.0.0.0` にする。
+- **専用の使い捨てVM/VPSで動かす。** ②③では攻撃者が本物のrootシェルを得る。
+- ③のコンテナはVMを動かすために `SYS_ADMIN` と seccomp/AppArmor の無効化が必要で、通常のコンテナより隔離が弱い。
+- ①のwgetやcurlは、Cowrieのコンテナから実際に外部へ取得しに行く。
+- `.env` の `BACKEND_PASSWORD` は初回にランダム生成される。変えたら setup.sh を再実行する。
+- SSHバナー、暗号方式、ホスト名、許可するIDとパスワードは、すべてCowrieの既定値のまま。
+
+## ②の裏側を自分のサーバに変える
+`config/proxy.cfg` の `backend_ssh_host` / `backend_telnet_host` と `backend_user` を変更し、
+`.env` の `BACKEND_PASSWORD` をそのサーバのパスワードにする。
+その場合は `compose.yml` の `backend-net` の遮断が効かないので、サーバ側で外向き通信を制限すること。
+Telnetのログイン表示が `ubuntu login:` でないときは `telnet_username_prompt_regex` も合わせる。
+COWRIE_EOF
+
+# 裏側用パスワードは初回にランダム生成する
+if grep -q '^BACKEND_PASSWORD=@RANDOM@$' .env; then
+  sed -i "s/@RANDOM@/$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')/" .env
+fi
+[ "$LAN" = 0 ] || sed -i 's/^BIND_ADDR=.*/BIND_ADDR=0.0.0.0/' .env
+chmod 600 .env
+}
+
+# ---------------------------------------------------------------- 起動と確認
+
+smoke() {
+  local p b ng=0 host=$BIND_ADDR
+  [ "$host" != 0.0.0.0 ] || host=127.0.0.1
+  for p in "$SHELL_SSH_PORT" "$PROXY_SSH_PORT" "$POOL_SSH_PORT"; do
+    b=$(timeout 10 bash -c "head -1 </dev/tcp/$host/$p" 2>/dev/null | tr -d '\r') || true
+    case $b in SSH-*) echo "    SSH    $p  OK  $b" ;; *) echo "    SSH    $p  NG"; ng=1 ;; esac
+  done
+  for p in "$SHELL_TELNET_PORT" "$PROXY_TELNET_PORT" "$POOL_TELNET_PORT"; do
+    # Telnetの最初の1バイトは文字ではない (0xFF) ので、文字検索ではなくバイト数で判定する
+    b=0
+    for _ in 1 2 3; do
+      b=$(timeout 10 bash -c "head -c1 </dev/tcp/$host/$p" 2>/dev/null | wc -c) || true
+      [ "$b" -lt 1 ] || break
+      sleep 5
+    done
+    if [ "$b" -ge 1 ]; then echo "    Telnet $p  OK"; else echo "    Telnet $p  NG"; ng=1; fi
+  done
+  return $ng
+}
+
+if [ "$ACTION" = down ] || [ "$ACTION" = reset ]; then
+  cd "$LAB_DIR" 2>/dev/null || die "$LAB_DIR がありません。"
+  check_docker
+  if [ "$ACTION" = reset ]; then dk compose down -v; else dk compose down; fi
+  exit 0
+fi
+
+if [ "$ACTION" = up ]; then
+  [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "x86_64のLinux専用です (今: $(uname -s) $(uname -m))。"
+  check_docker
+fi
+mkdir -p "$LAB_DIR"
+cd "$LAB_DIR"
+write_files
+if [ "$ACTION" = files ]; then say "作成だけ行いました。起動: cd $LAB_DIR && docker compose up -d --build --wait"; exit 0; fi
+
+load_env
+check_ports
+
+say "ビルド (初回は数分かかる)"
+dk compose build
+
+say "起動 (③のVMが立ち上がるまで待つ)"
+if ! dk compose up -d --force-recreate --wait --wait-timeout 600; then
+  dk compose ps -a || true
+  dk compose logs --tail 40 || true
+  die "起動できませんでした。上のログを確認してください。"
+fi
+
+say "ポートの確認"
+smoke || die "応答しないポートがあります。確認: cd $LAB_DIR && docker compose logs"
+
+say "KVMの使用状況: $(dk compose logs pool 2>/dev/null | sed -n 's/.*\[pool\] hypervisor: //p' | tail -1) (qemu はKVMなしの低速動作)"
+
+cat <<EOF
+
+準備完了
+
+  ① シェル     ssh -p $SHELL_SSH_PORT root@127.0.0.1     telnet 127.0.0.1 $SHELL_TELNET_PORT
+  ② プロキシ   ssh -p $PROXY_SSH_PORT root@127.0.0.1     telnet 127.0.0.1 $PROXY_TELNET_PORT
+  ③ プール     ssh -p $POOL_SSH_PORT root@127.0.0.1     telnet 127.0.0.1 $POOL_TELNET_PORT
+
+  ログイン:   Cowrieの既定値。IDは何でも可
+              (rootのパスワードだけ root、123456、honeypotを含むものは不可)
+  ログ:       cd $LAB_DIR && docker compose exec shell tail -f var/log/cowrie/cowrie.json
+  停止:       bash setup.sh --down
+EOF
+if [ "$BIND_ADDR" = 127.0.0.1 ]; then
+  echo "  接続元:     このPCの127.0.0.1からのみ。IPアドレスで接続するには bash setup.sh --lan"
+else
+  echo "  接続元:     このPCの外からも接続可 ($BIND_ADDR)。IPアドレス: $(hostname -I 2>/dev/null || true)"
+fi
+
+
+
+
+
